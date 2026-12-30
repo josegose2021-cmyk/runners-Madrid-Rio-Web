@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Análisis con IA · Runners Madrid Río</title>
+    <meta
+      name="description"
+      content="Análisis con IA de los tests y de cada corredor del club Runners Madrid Río: crónica para WhatsApp, informe para el entrenador y evolución individual."
+    />
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#141827" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=DM+Sans:wght@400;500;600;700&display=swap"
+    />
+    <link rel="icon" href="./favicon.ico" />
+    <link rel="alternate icon" href="./favicon.png" type="image/png" />
+    <link rel="stylesheet" href="./ia.css" />
+    <script>
+      window.RMR_IA_URL = "https://rmr-club-ia.josegose2021.workers.dev";
+    </script>
+  </head>
+  <body class="ia-body">
+    <!-- Puerta de acceso -->
+    <section id="ia-gate" class="ia-gate" hidden>
+      <div class="ia-gate-card">
+        <img class="ia-gate-logo" src="./favicon.png" alt="Runners Madrid Río" width="56" height="56" />
+        <p class="ia-eyebrow">Runners Madrid Río</p>
+        <h1 class="ia-gate-title">Zona privada del club</h1>
+        <p class="ia-gate-text">
+          El análisis con IA es solo para miembros del club. Escribe el código de acceso que te pasó el
+          entrenador.
+        </p>
+        <form id="gate-form" class="ia-gate-form" autocomplete="off" novalidate>
+          <label class="ia-label" for="gate-code">Código de acceso</label>
+          <input
+            id="gate-code"
+            class="ia-input"
+            type="text"
+            name="code"
+            placeholder="RMR•••"
+            maxlength="32"
+            autocapitalize="characters"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button class="ia-btn primary" type="submit">Entrar</button>
+        </form>
+        <p id="gate-error" class="ia-error" role="alert" hidden></p>
+        <a class="ia-link" href="./">← Volver a la web del club</a>
+      </div>
+    </section>
+
+    <!-- Página principal -->
+    <div id="ia-main" hidden>
+      <header class="ia-topbar">
+        <a class="ia-home" href="./" aria-label="Runners Madrid Río · inicio">
+          <img src="./favicon.png" alt="" width="36" height="36" />
+          <span>Runners <b>Madrid Río</b></span>
+        </a>
+        <a class="ia-back" href="./">← Volver a la web</a>
+      </header>
+
+      <main class="ia-shell">
+        <div class="ia-hero">
+          <p class="ia-eyebrow">Asistente de entrenamiento</p>
+          <h1 class="ia-title">Análisis <em>con IA</em></h1>
+          <p class="ia-sub">
+            Crónicas para el grupo, informes para el entrenador y análisis individuales. Los números salen
+            de la hoja del club; la IA solo los explica y aconseja.
+          </p>
+        </div>
+
+        <div class="ia-tabs" role="tablist" aria-label="Tipo de análisis">
+          <button
+            type="button"
+            class="ia-tab"
+            id="tab-test"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-test"
+            data-tab="test"
+          >
+            Test del club
+          </button>
+          <button
+            type="button"
+            class="ia-tab"
+            id="tab-corredor"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-corredor"
+            data-tab="corredor"
+          >
+            Corredor/a
+          </button>
+        </div>
+
+        <div id="options-error" class="ia-alert" role="alert" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+          </svg>
+          <span id="options-error-text"></span>
+          <button type="button" class="ia-btn ghost small" id="options-retry">Reintentar</button>
+        </div>
+
+        <!-- Test del club -->
+        <section id="panel-test" class="ia-panel" role="tabpanel" aria-labelledby="tab-test">
+          <div class="ia-card">
+            <div class="ia-field">
+              <label class="ia-label" for="test-select">Prueba</label>
+              <select id="test-select" class="ia-select" disabled>
+                <option value="">Cargando pruebas…</option>
+              </select>
+            </div>
+            <div class="ia-actions">
+              <button type="button" class="ia-btn primary" id="btn-cronica" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v3.5M12 17.5V21M3 12h3.5M17.5 12H21M5.6 5.6l2.5 2.5M15.9 15.9l2.5 2.5M18.4 5.6l-2.5 2.5M8.1 15.9l-2.5 2.5" />
+                </svg>
+                <span>Crónica para WhatsApp</span>
+              </button>
+              <button type="button" class="ia-btn" id="btn-informe" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                  <path d="M14 2v6h6" />
+                  <path d="M8 13h8M8 17h8M8 9h2" />
+                </svg>
+                <span>Informe para el entrenador</span>
+              </button>
+            </div>
+            <p class="ia-hint">
+              La crónica es un texto corto y motivador para copiar en el grupo de WhatsApp. El informe es
+              interno: progreso, grupos, ausencias y propuestas de entrenamiento.
+            </p>
+          </div>
+
+          <div id="test-loading" class="ia-loading" hidden>
+            <span class="ia-spinner" aria-hidden="true"></span>
+            <span id="test-loading-text">Generando…</span>
+          </div>
+
+          <div id="test-error" class="ia-alert" role="alert" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+              <path d="M12 9v4" />
+              <path d="M12 17h.01" />
+            </svg>
+            <span id="test-error-text"></span>
+          </div>
+
+          <div id="test-result" class="ia-result" hidden>
+            <div class="ia-result-head">
+              <div>
+                <p class="ia-result-kicker">Resultado</p>
+                <h2 class="ia-result-title" id="test-result-title"></h2>
+              </div>
+              <button type="button" class="ia-btn ghost small" id="test-copy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="11" height="11" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg>
+                <span>Copiar</span>
+              </button>
+            </div>
+            <div class="ia-text" id="test-result-text"></div>
+            <p class="ia-meta" id="test-result-meta"></p>
+          </div>
+        </section>
+
+        <!-- Corredor/a -->
+        <section id="panel-corredor" class="ia-panel" role="tabpanel" aria-labelledby="tab-corredor" hidden>
+          <div class="ia-card">
+            <div class="ia-field">
+              <label class="ia-label" for="runner-select">Corredor/a</label>
+              <select id="runner-select" class="ia-select" disabled>
+                <option value="">Cargando corredores…</option>
+              </select>
+            </div>
+            <div class="ia-actions">
+              <button type="button" class="ia-btn primary" id="btn-corredor" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 17l6-6 4 4 8-8" />
+                  <path d="M14 7h7v7" />
+                </svg>
+                <span>Analizar corredor/a</span>
+              </button>
+            </div>
+            <p class="ia-hint">
+              Evolución prueba a prueba, puntos fuertes, aspectos a mejorar y propuestas concretas para las
+              próximas semanas. Se tienen en cuenta todas sus marcas de la temporada.
+            </p>
+          </div>
+
+          <div id="runner-loading" class="ia-loading" hidden>
+            <span class="ia-spinner" aria-hidden="true"></span>
+            <span id="runner-loading-text">Generando…</span>
+          </div>
+
+          <div id="runner-error" class="ia-alert" role="alert" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+              <path d="M12 9v4" />
+              <path d="M12 17h.01" />
+            </svg>
+            <span id="runner-error-text"></span>
+          </div>
+
+          <div id="runner-result" class="ia-result" hidden>
+            <div class="ia-result-head">
+              <div>
+                <p class="ia-result-kicker">Resultado</p>
+                <h2 class="ia-result-title" id="runner-result-title"></h2>
+              </div>
+              <button type="button" class="ia-btn ghost small" id="runner-copy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="11" height="11" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg>
+                <span>Copiar</span>
+              </button>
+            </div>
+            <div class="ia-text" id="runner-result-text"></div>
+            <p class="ia-meta" id="runner-result-meta"></p>
+          </div>
+        </section>
+
+        <p class="ia-disclaimer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M12 16v-4M12 8h.01" />
+          </svg>
+          <span>
+            Los tiempos, medias y comparaciones se calculan automáticamente desde la hoja «Runners Madrid Río
+            - Datos». La IA puede equivocarse al redactar: revisa el texto antes de publicarlo. No es consejo
+            médico; si hay molestias, consulta a un profesional.
+          </span>
+        </p>
+      </main>
+
+      <footer class="ia-footer">
+        <span>Runners Madrid Río · Temporada <span id="season-label">2026/2027</span></span>
+        <span aria-hidden="true">·</span>
+        <a href="./">Ver la web del club</a>
+      </footer>
+    </div>
+
+    <script src="./ia.js" defer></script>
+  </body>
+</html>

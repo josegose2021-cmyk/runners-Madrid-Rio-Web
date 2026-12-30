@@ -1,30 +1,40 @@
-// Worker de análisis con IA para la web del club Runners Madrid Río.
+// Worker de análisis con IA para la web del club Runners Madrid Río (v2).
 //
 // Cloudflare Worker sin dependencias: se puede pegar tal cual en el editor del
-// dashboard de Cloudflare (Workers & Pages > Create > Create Worker > Edit code).
+// dashboard de Cloudflare (Workers & Pages > rmr-club-ia > Edit code).
 //
 // Qué hace:
 //   - Lee la hoja «Runners Madrid Río - Datos» (pestañas Resultados y Corredores).
-//   - Calcula de forma determinista las estadísticas de un corredor o de una prueba.
+//   - Calcula de forma determinista las estadísticas (por corredor, por prueba y por grupo).
 //   - Envía solo esas estadísticas a Gemini (la clave nunca sale del Worker) y
 //     devuelve el texto generado en español.
 //   - Cachea cada análisis 12 h en memoria (la clave de caché incluye los datos,
 //     así que si cambia la hoja se regenera) y limita peticiones por IP.
 //
+// Enfoque:
+//   - Nada de competición entre corredores: el foco es mejorar trimestre a trimestre.
+//   - El análisis individual (/api/corredor) es público porque se muestra en la ficha
+//     de cada corredor; solo usa los datos de ese corredor (sin comparar con nadie).
+//   - El análisis general (/api/test) y el de un grupo (/api/grupo) son solo para el
+//     entrenador: exigen la cabecera X-Trainer-Key con el secreto TRAINER_KEY.
+//
 // Variables y secretos del Worker:
 //   GEMINI_API_KEY       (obligatorio, secreto)  clave de Google AI Studio
+//   TRAINER_KEY          (obligatorio, secreto)  clave del panel del entrenador (no usar RMR27)
 //   GEMINI_MODEL         (opcional)              por defecto "gemini-helium"
 //   SHEET_ID             (opcional)              hoja del club
 //   CACHE_TTL_SECONDS    (opcional)              caché de la hoja, 60 s
 //   ALLOWED_ORIGINS      (opcional)              "*" por defecto, o lista separada por comas
 //
 // Rutas:
-//   GET  /                 información del Worker
-//   GET  /api/health       {ok:true}
-//   GET  /api/opciones     {season, tests:[...], runners:[...]}  (para los desplegables de ia.html)
-//   POST /api/corredor     {runner, group}                  -> análisis individual
-//   POST /api/test         {month, event, tipo}             -> tipo: "cronica" | "informe"
-//                          devuelve {ok:true, text, cached, meta}
+//   GET  /                          información del Worker
+//   GET  /api/health                {ok:true}
+//   GET  /api/opciones              {season, tests:[...], groups:[...]}
+//   GET  /api/entrenador/verificar  (cabecera X-Trainer-Key) -> {ok:true}
+//   POST /api/corredor              {runner, group}              -> análisis individual (público)
+//   POST /api/test                  {month, event, tipo}         -> "cronica" | "informe" (entrenador)
+//   POST /api/grupo                 {month, event, group}        -> informe del grupo (entrenador)
+//   Todos los POST devuelven {ok:true, text, cached, meta}.
 
 const DEFAULT_SHEET_ID = "1Yz4bLaoBl0P3KL4e_9V6oLGqvi0_w_l_K3cc9zDFB4g";
 const DEFAULT_CACHE_TTL_SECONDS = 60;
@@ -33,12 +43,16 @@ const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1bet
 const GEMINI_TIMEOUT_MS = 55000;
 const FETCH_TIMEOUT_MS = 15000;
 const MAX_BODY_LENGTH = 8192;
-const MAX_PROMPT_LENGTH = 24000;
+const MAX_PROMPT_LENGTH = 36000;
 const AI_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-const AI_CACHE_MAX = 200;
-const IP_RATE_LIMIT = 10;
+const AI_CACHE_MAX = 300;
+const IP_RATE_LIMIT = 20;
 const IP_RATE_WINDOW_MS = 60 * 1000;
-const PROMPT_VERSION = "club-ia-v1";
+const TRAINER_FAIL_LIMIT = 8;
+const TRAINER_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const PROMPT_VERSION = "club-ia-v2";
+const TRAINER_PATHS = new Set(["/api/test", "/api/grupo"]);
+const PUBLIC_ACCESS_CODE = "RMR27";
 
 const EVENT_NAMES = ["Test 5K", "Series 900m", "Series 950m", "Series 1000m", "Series 1350m"];
 const EVENT_ORDER = { "Test 5K": 1, "Series 900m": 2, "Series 950m": 3, "Series 1000m": 4, "Series 1350m": 5 };
@@ -49,6 +63,7 @@ const MONTH_ORDER = ["octubre", "noviembre", "diciembre", "enero", "febrero", "m
 let sheetCache = { data: null, at: 0, sheetId: "" };
 const aiCache = new Map();
 const ipHits = new Map();
+const trainerFails = new Map();
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -70,7 +85,7 @@ export default {
         headers: {
           ...cors,
           "access-control-allow-methods": "GET, POST, OPTIONS",
-          "access-control-allow-headers": "content-type",
+          "access-control-allow-headers": "content-type, x-trainer-key",
           "access-control-max-age": "86400",
         },
       });
@@ -82,12 +97,15 @@ export default {
           return json({
             ok: true,
             service: "rmr-club-ia",
+            version: 2,
             descripcion: "Análisis con IA de Runners Madrid Río (datos de Google Sheets + Gemini)",
             endpoints: {
               health: "GET /api/health",
               opciones: "GET /api/opciones",
-              corredor: "POST /api/corredor {runner, group}",
-              test: "POST /api/test {month, event, tipo: 'cronica' | 'informe'}",
+              entrenador: "GET /api/entrenador/verificar (cabecera X-Trainer-Key)",
+              corredor: "POST /api/corredor {runner, group} (público; para la ficha del corredor)",
+              test: "POST /api/test {month, event, tipo: 'cronica' | 'informe'} (solo entrenador)",
+              grupo: "POST /api/grupo {month, event, group} (solo entrenador)",
             },
           }, 200, cors);
         }
@@ -96,17 +114,27 @@ export default {
           const data = await getSheetData(env);
           return json(buildOptions(data), 200, { ...cors, "cache-control": "public, max-age=60" });
         }
+        if (path === "/api/entrenador/verificar") {
+          const failure = authenticateTrainer(request, env);
+          if (failure) return trainerErrorResponse(failure, cors);
+          return json({ ok: true }, 200, cors);
+        }
         return json({ ok: false, error: "Ruta no encontrada." }, 404, cors);
       }
 
       if (request.method !== "POST") {
         return json({ ok: false, error: "Método no permitido." }, 405, cors);
       }
-      if (path !== "/api/corredor" && path !== "/api/test") {
+      if (path !== "/api/corredor" && path !== "/api/test" && path !== "/api/grupo") {
         return json({ ok: false, error: "Ruta no encontrada." }, 404, cors);
       }
 
       const ip = getClientIp(request);
+      if (TRAINER_PATHS.has(path)) {
+        const failure = authenticateTrainer(request, env);
+        if (failure) return trainerErrorResponse(failure, cors);
+      }
+
       const decision = checkRateLimit(ip);
       if (!decision.allowed) {
         return json(
@@ -131,7 +159,12 @@ export default {
       }
 
       const data = await getSheetData(env);
-      const facts = path === "/api/corredor" ? buildRunnerFacts(data, body) : buildTestFacts(data, body);
+      const facts =
+        path === "/api/corredor"
+          ? buildRunnerFacts(data, body)
+          : path === "/api/grupo"
+            ? buildGroupFacts(data, body)
+            : buildTestFacts(data, body);
 
       const cacheKey = `${path}:${hash(JSON.stringify(facts))}:${PROMPT_VERSION}`;
       const cachedText = readAiCache(cacheKey);
@@ -162,6 +195,79 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
+// Acceso del entrenador (secreto TRAINER_KEY + cabecera X-Trainer-Key)
+// ---------------------------------------------------------------------------
+
+function trainerConfigProblem(env) {
+  const key = typeof env.TRAINER_KEY === "string" ? env.TRAINER_KEY.trim() : "";
+  if (!key) {
+    return "El panel del entrenador requiere configurar TRAINER_KEY como secreto en el Worker (Cloudflare → Worker → Settings → Variables and Secrets).";
+  }
+  if (key.toUpperCase() === PUBLIC_ACCESS_CODE) {
+    return "TRAINER_KEY no puede ser el código público del club (RMR27). Elige una clave larga y secreta distinta.";
+  }
+  if (key.length < 10) {
+    return "TRAINER_KEY es demasiado corta. Usa al menos 10 caracteres (mejor una frase larga fácil de recordar).";
+  }
+  return "";
+}
+
+function authenticateTrainer(request, env) {
+  const problem = trainerConfigProblem(env);
+  if (problem) return { status: 500, message: problem };
+
+  const ip = getClientIp(request);
+  const now = Date.now();
+  const fails = (trainerFails.get(ip) || []).filter((t) => t > now - TRAINER_FAIL_WINDOW_MS);
+  if (fails.length >= TRAINER_FAIL_LIMIT) {
+    trainerFails.set(ip, fails);
+    const retryAfter = Math.max(1, Math.ceil((fails[0] + TRAINER_FAIL_WINDOW_MS - now) / 1000));
+    return {
+      status: 429,
+      message: "Demasiados intentos con clave incorrecta. Espera unos minutos antes de volver a intentarlo.",
+      headers: { "retry-after": String(retryAfter) },
+    };
+  }
+
+  const expected = String(env.TRAINER_KEY).trim();
+  const suppliedRaw = request.headers.get("x-trainer-key");
+  const supplied = suppliedRaw === null ? "" : String(suppliedRaw).trim();
+  if (!supplied || !safeEqual(supplied, expected)) {
+    fails.push(now);
+    trainerFails.set(ip, fails);
+    pruneMap(trainerFails, 5000, (times) => (times[times.length - 1] ?? 0) > now - TRAINER_FAIL_WINDOW_MS);
+    return { status: 401, message: "Clave de entrenador incorrecta." };
+  }
+
+  if (fails.length) trainerFails.delete(ip);
+  return null;
+}
+
+function trainerErrorResponse(failure, cors) {
+  const headers = { ...cors };
+  if (failure.headers) Object.assign(headers, failure.headers);
+  if (failure.status === 429) return json({ ok: false, error: failure.message }, 429, headers);
+  return json({ ok: false, error: failure.message }, failure.status, headers);
+}
+
+function safeEqual(a, b) {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function pruneMap(map, maxSize, keep) {
+  if (map.size <= maxSize) return;
+  for (const [key, value] of map) {
+    if (map.size <= maxSize) break;
+    if (!keep(value)) map.delete(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Lectura de la hoja (misma lógica que club-sheet-worker.js)
 // ---------------------------------------------------------------------------
 
@@ -187,7 +293,7 @@ async function fetchTab(sheetId, name) {
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   let res;
   try {
-    res = await fetch(url, { redirect: "follow", signal: controller.signal, headers: { "user-agent": "rmr-club-ia/1.0" } });
+    res = await fetch(url, { redirect: "follow", signal: controller.signal, headers: { "user-agent": "rmr-club-ia/2.0" } });
   } catch {
     throw new Error(`No se pudo conectar con Google Sheets para leer «${name}». Inténtalo de nuevo en unos segundos.`);
   } finally {
@@ -223,7 +329,8 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
     const timeRaw = clean(r[7]);
     if (!season || !quarterRaw || !month || !group || !runner || !eventRaw || !split || !timeRaw) continue;
     if (/^media(?:\s+.*)?$/i.test(split)) continue;
-    if (!normalizeQuarter(quarterRaw)) continue;
+    const quarter = normalizeQuarter(quarterRaw);
+    if (!quarter) continue;
     const event = normalizeEvent(eventRaw);
     if (!allowed.has(event)) continue;
     const seconds = parseTime(timeRaw);
@@ -231,7 +338,7 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
     const id = `${season}|${quarterRaw}|${month}|${group}|${runner}|${event}|${split}|${seconds}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    records.push({ id, season, month, order: 0, runner, group, event, split, seconds });
+    records.push({ id, season, quarter, month, order: 0, runner, group, event, split, seconds });
   }
 
   const { hiddenRunners, roster } = parseRunners(runnerRows);
@@ -282,7 +389,7 @@ function parseRunners(rows) {
 }
 
 // ---------------------------------------------------------------------------
-// Opciones para los desplegables de la página de análisis
+// Opciones para los desplegables del panel del entrenador
 // ---------------------------------------------------------------------------
 
 function buildOptions(data) {
@@ -300,25 +407,15 @@ function buildOptions(data) {
     })
     .filter((t) => t.participantes > 0);
 
-  const seen = new Set();
-  const runners = [];
-  for (const r of visible) {
-    const key = runnerKeyOf(r.runner, r.group);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    runners.push({ runner: r.runner, group: r.group, groupLabel: groupTitle(r.group) });
-  }
-  runners.sort(
-    (a, b) =>
-      a.runner.localeCompare(b.runner, "es") ||
-      a.groupLabel.localeCompare(b.groupLabel, "es", { numeric: true }),
-  );
+  const groupSet = new Set();
+  for (const r of visible) groupSet.add(groupTitle(r.group));
+  const groups = [...groupSet].sort(naturalGroupCompare);
 
-  return { ok: true, season: data.season, tests, runners };
+  return { ok: true, season: data.season, tests, groups };
 }
 
 // ---------------------------------------------------------------------------
-// Estadísticas: corredor
+// Estadísticas: corredor (solo sus propios datos; sin comparaciones)
 // ---------------------------------------------------------------------------
 
 function buildRunnerFacts(data, body) {
@@ -330,10 +427,13 @@ function buildRunnerFacts(data, body) {
     throw new HttpError(404, "Ese corredor no está disponible en la web.");
   }
   const visible = data.visible;
-  const mine = visible.filter((r) => r.runner === runner && r.group === group);
+  const groupInputTitle = groupTitle(group);
+  const mine = visible.filter(
+    (r) => r.runner === runner && (r.group === group || groupTitle(r.group) === groupInputTitle),
+  );
   if (!mine.length) throw new HttpError(404, "No hay registros para ese corredor en la temporada.");
 
-  const label = groupTitle(group);
+  const label = groupTitle(mine[0].group);
   const tests = listTests(visible);
   const pruebas = [];
   const usedKeys = new Set();
@@ -342,11 +442,7 @@ function buildRunnerFacts(data, body) {
     const rows = mine.filter((r) => r.month === t.month && r.event === t.event);
     if (!rows.length) continue;
     const dist = DISTANCES[t.event];
-    const testResults = computeTestResults(visible, t.month, t.event);
-    const groupResults = testResults ? testResults.results.filter((r) => r.groupTitle === label) : [];
-    const groupAvgPace = groupResults.length ? mean(groupResults.map((r) => r.pace)) : null;
-
-    const item = { prueba: testLabel(t) };
+    const item = { prueba: testLabel(t), mes: t.month, trimestre: rows[0].quarter || "" };
     let pace = null;
     let eq5k = null;
 
@@ -380,22 +476,54 @@ function buildRunnerFacts(data, body) {
         .map((r) => ({ serie: r.split, tiempo: fmtTime(r.seconds) }));
     }
 
-    if (groupAvgPace !== null) {
-      item.mediaGrupo = { ritmoMedio: fmtPace(groupAvgPace), deltaRitmoSegundosKm: round1(pace - groupAvgPace) };
-    }
     usedKeys.add(`${t.month}|${t.event}`);
-    pruebas.push({ item, pace, eq5k, key: `${t.month}|${t.event}` });
+    pruebas.push({ item, pace, eq5k, key: `${t.month}|${t.event}`, tipo: item.tipo });
   }
 
   if (!pruebas.length) throw new HttpError(404, "No hay marcas válidas para ese corredor.");
 
-  const first = pruebas[0];
-  const last = pruebas[pruebas.length - 1];
-  const best = pruebas.slice().sort((a, b) => a.eq5k - b.eq5k)[0];
+  // Variación frente a la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K)
+  const lastByType = {};
+  for (const p of pruebas) {
+    const prev = lastByType[p.tipo];
+    p.item.variacionVsAnteriorMismoTipo = prev
+      ? {
+          pruebaAnterior: prev.item.prueba,
+          variacionRitmoEquivalente5KSegundosKm: round1(p.eq5k - prev.eq5k),
+        }
+      : null;
+    lastByType[p.tipo] = p;
+  }
+
+  // Resumen por trimestre (trimestre a trimestre; nunca mezcla tipos de prueba)
+  const quarterMap = new Map();
+  for (const p of pruebas) {
+    const q = p.item.trimestre || "Trimestre sin indicar";
+    if (!quarterMap.has(q)) quarterMap.set(q, []);
+    quarterMap.get(q).push(p);
+  }
+  const quarterNames = [...quarterMap.keys()].sort((a, b) => quarterOrder(a) - quarterOrder(b));
+  const trimestres = [];
+  let prevQuarter = null;
+  for (const q of quarterNames) {
+    const list = quarterMap.get(q);
+    const ev = evolutionByType(list.map((p) => ({ label: p.item.prueba, tipo: p.tipo, eq5k: p.eq5k })));
+    trimestres.push({
+      trimestre: q,
+      pruebasRealizadas: list.length,
+      pruebas: list.map((p) => p.item.prueba),
+      mediaRitmoEquivalente5K: formatMeanPaces(ev),
+      evolucionDentroDelTrimestre: { series: ev.series, test5K: ev.test5K },
+      respectoTrimestreAnterior: compareWithPreviousQuarter(prevQuarter, ev, prevQuarter ? prevQuarter.trimestre : ""),
+    });
+    prevQuarter = { trimestre: q, meanSeries: ev.meanSeries, meanTest5K: ev.meanTest5K };
+  }
+
   const missing = tests.filter((t) => !usedKeys.has(`${t.month}|${t.event}`)).map((t) => testLabel(t));
+  const allEv = evolutionByType(pruebas.map((p) => ({ label: p.item.prueba, tipo: p.tipo, eq5k: p.eq5k })));
 
   return {
-    nota: "Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba) para poder comparar pruebas de distinta distancia; un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por el mejor 5K, igual que en la web.",
+    nota: "Datos solo de este corredor: no hay comparaciones con otros corredores ni con medias de grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba); un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. La comparación principal es entre pruebas del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres.",
     meta: {
       tipo: "corredor",
       titulo: runner,
@@ -408,30 +536,159 @@ function buildRunnerFacts(data, body) {
       temporada: data.season,
       pruebasDisponiblesTemporada: tests.length,
       pruebasRealizadas: pruebas.length,
+      porcentajeParticipacion: tests.length ? Math.round((pruebas.length / tests.length) * 100) : 0,
       pruebasNoRealizadas: missing,
+      trimestresConDatos: quarterNames.filter((q) => quarterOrder(q) < 9),
+      hayDatosDeMasDeUnTrimestre: trimestres.length >= 2,
     },
     resumen: {
-      mejorRitmoEquivalente5K: { prueba: best.item.prueba, ritmoEquivalente5K: best.item.ritmoEquivalente5K },
-      evolucionPrimeraAUltima:
-        pruebas.length >= 2
+      evolucionPorTipo: {
+        series: allEv.series,
+        test5K: allEv.test5K,
+      },
+      variacionEntreTrimestres:
+        trimestres.length >= 2
           ? {
-              desde: first.item.prueba,
-              hasta: last.item.prueba,
-              metrica: "Variación del ritmo equivalente 5K en segundos por km (negativo = mejora)",
-              variacionRitmoEquivalente5KSegundosKm: round1(last.eq5k - first.eq5k),
+              desde: trimestres[0].trimestre,
+              hasta: trimestres[trimestres.length - 1].trimestre,
+              series: trimestres[trimestres.length - 1].respectoTrimestreAnterior
+                ? trimestres[trimestres.length - 1].respectoTrimestreAnterior.series
+                : null,
+              test5K: trimestres[trimestres.length - 1].respectoTrimestreAnterior
+                ? trimestres[trimestres.length - 1].respectoTrimestreAnterior.test5K
+                : null,
             }
           : null,
     },
-    pruebas: pruebas.map((p) => ({
-      ...p.item,
-      esMejorRitmoEquivalente5K: p.key === best.key,
-    })),
+    trimestres,
+    pruebas: pruebas.map((p) => p.item),
   };
 }
 
 // ---------------------------------------------------------------------------
-// Estadísticas: prueba (crónica e informe)
+// Estadísticas: prueba del club (crónica e informe) y grupo
 // ---------------------------------------------------------------------------
+
+function findPrevComparableTest(tests, current) {
+  const currentIs5K = current.event === "Test 5K";
+  for (let i = tests.length - 1; i >= 0; i--) {
+    const t = tests[i];
+    if (monthOrder(t.month) > monthOrder(current.month)) continue;
+    if (t.key === current.key) continue;
+    if ((t.event === "Test 5K") !== currentIs5K) continue;
+    // dentro de un mismo mes solo vale una prueba anterior en el orden de eventos
+    if (t.month === current.month && (EVENT_ORDER[t.event] ?? 99) >= (EVENT_ORDER[current.event] ?? 99)) continue;
+    return t;
+  }
+  return null;
+}
+
+// Evolución por tipo de prueba (series con series; Test 5K con Test 5K).
+// list: [{ label, tipo: "Series" | "Test 5K", eq5k }]
+function evolutionByType(list) {
+  const series = list.filter((x) => x.tipo === "Series");
+  const test5K = list.filter((x) => x.tipo === "Test 5K");
+  const span = (arr) =>
+    arr.length >= 2
+      ? {
+          desde: arr[0].label,
+          hasta: arr[arr.length - 1].label,
+          pruebas: arr.length,
+          variacionRitmoEquivalente5KSegundosKm: round1(arr[arr.length - 1].eq5k - arr[0].eq5k),
+        }
+      : null;
+  return {
+    series: span(series),
+    test5K: span(test5K),
+    meanSeries: series.length ? mean(series.map((x) => x.eq5k)) : null,
+    meanTest5K: test5K.length ? mean(test5K.map((x) => x.eq5k)) : null,
+  };
+}
+
+function formatMeanPaces(ev) {
+  return {
+    series: ev.meanSeries === null ? null : fmtPace(ev.meanSeries),
+    test5K: ev.meanTest5K === null ? null : fmtPace(ev.meanTest5K),
+  };
+}
+
+function compareWithPreviousQuarter(prevQuarter, ev, previousTrimestre) {
+  if (!prevQuarter) return null;
+  const build = (meanNow, meanPrev) =>
+    meanNow !== null && meanPrev !== null
+      ? {
+          trimestreAnterior: previousTrimestre,
+          variacionRitmoEquivalente5KSegundosKm: round1(meanNow - meanPrev),
+        }
+      : null;
+  return {
+    series: build(ev.meanSeries, prevQuarter.meanSeries),
+    test5K: build(ev.meanTest5K, prevQuarter.meanTest5K),
+  };
+}
+
+// Agrupa una serie de pruebas (con label, tipo, trimestre, eq5k) por trimestre.
+function summarizeQuarters(serie) {
+  const qMap = new Map();
+  for (const s of serie) {
+    const q = s.trimestre || "Trimestre sin indicar";
+    if (!qMap.has(q)) qMap.set(q, []);
+    qMap.get(q).push(s);
+  }
+  const trimestres = [];
+  let prevQuarter = null;
+  for (const q of [...qMap.keys()].sort((a, b) => quarterOrder(a) - quarterOrder(b))) {
+    const list = qMap.get(q);
+    const ev = evolutionByType(list);
+    trimestres.push({
+      trimestre: q,
+      pruebasRealizadas: list.length,
+      pruebas: list.map((s) => s.label),
+      mediaRitmoEquivalente5K: formatMeanPaces(ev),
+      evolucionDentroDelTrimestre: { series: ev.series, test5K: ev.test5K },
+      respectoTrimestreAnterior: compareWithPreviousQuarter(prevQuarter, ev, prevQuarter ? prevQuarter.trimestre : ""),
+    });
+    prevQuarter = { trimestre: q, meanSeries: ev.meanSeries, meanTest5K: ev.meanTest5K };
+  }
+  return trimestres;
+}
+
+// Evolución de las medias del club en la temporada hasta la prueba indicada (sin nombres)
+function buildClubEvolution(visible, tests, current) {
+  const idx = tests.findIndex((t) => t.key === current.key);
+  const hasta = tests.slice(0, idx + 1);
+  const serie = [];
+  for (const t of hasta) {
+    const res = computeTestResults(visible, t.month, t.event);
+    if (!res || !res.results.length) continue;
+    const prev = findPrevComparableTest(tests, t);
+    const prevRes = prev ? computeTestResults(visible, prev.month, prev.event) : null;
+    serie.push({
+      label: testLabel(t),
+      tipo: t.event === "Test 5K" ? "Test 5K" : "Series",
+      trimestre: res.results[0].quarter || "Trimestre sin indicar",
+      eq5k: mean(res.results.map((r) => r.eq5k)),
+      participantes: res.results.length,
+      ritmoMedio: fmtPace(mean(res.results.map((r) => r.pace))),
+      prev: prevRes && prevRes.results.length
+        ? { label: testLabel(prev), eq: mean(prevRes.results.map((r) => r.eq5k)) }
+        : null,
+    });
+  }
+
+  const porPrueba = serie.map((s) => ({
+    prueba: s.label,
+    trimestre: s.trimestre,
+    participantes: s.participantes,
+    ritmoMedio: s.ritmoMedio,
+    ritmoEquivalente5KMedio: fmtPace(s.eq5k),
+    variacionVsAnteriorMismoTipo: s.prev
+      ? { pruebaAnterior: s.prev.label, variacionRitmoEquivalente5KSegundosKm: round1(s.eq5k - s.prev.eq) }
+      : null,
+  }));
+
+  return { porPrueba, trimestres: summarizeQuarters(serie) };
+}
 
 function buildTestFacts(data, body) {
   const monthRaw = clean(body.month);
@@ -455,55 +712,21 @@ function buildTestFacts(data, body) {
   const avgPace = mean(results.map((r) => r.pace));
   const avgTime = mean(results.map((r) => r.seconds));
   const avgEq5k = mean(results.map((r) => r.eq5k));
-
-  const top5 = sorted.slice(0, 5).map((r, i) => ({
-    puesto: i + 1,
-    nombre: r.runner,
-    grupo: r.groupTitle,
-    tiempo: fmtTime(r.seconds),
-    ritmo: fmtPace(r.pace),
-    ritmoEquivalente5K: fmtPace(r.eq5k),
-  }));
-
-  const groupMap = new Map();
-  for (const r of results) {
-    if (!groupMap.has(r.groupTitle)) groupMap.set(r.groupTitle, []);
-    groupMap.get(r.groupTitle).push(r);
-  }
-  const porGrupo = [...groupMap.entries()]
-    .map(([grupo, list]) => ({
-      grupo,
-      participantes: list.length,
-      tiempoMedio: fmtTime(mean(list.map((r) => r.seconds))),
-      ritmoMedio: fmtPace(mean(list.map((r) => r.pace))),
-    }))
-    .sort((a, b) => timeToSeconds(a.ritmoMedio) - timeToSeconds(b.ritmoMedio));
+  const trimestre = results[0].quarter || "";
 
   // Prueba anterior comparable dentro de la temporada: la última del mismo tipo
   // (Test 5K con Test 5K; series con series). Así no se compara un 5K con unas series.
-  const currentIs5K = current.event === "Test 5K";
-  let prevTest = null;
-  for (let i = tests.length - 1; i >= 0; i--) {
-    const t = tests[i];
-    if (monthOrder(t.month) > monthOrder(current.month)) continue;
-    if (t.key === current.key) continue;
-    if ((t.event === "Test 5K") !== currentIs5K) continue;
-    // dentro de un mismo mes solo vale una prueba anterior en el orden de eventos
-    if (t.month === current.month && (EVENT_ORDER[t.event] ?? 99) >= (EVENT_ORDER[current.event] ?? 99)) continue;
-    prevTest = t;
-    break;
-  }
+  const prevTest = findPrevComparableTest(tests, current);
   const prevResults = prevTest ? computeTestResults(visible, prevTest.month, prevTest.event) : null;
 
   let pruebaAnterior = null;
   let progreso = null;
   if (prevTest && prevResults && prevResults.results.length) {
-    const prevAvgPace = mean(prevResults.results.map((r) => r.pace));
     const prevAvgEq5k = mean(prevResults.results.map((r) => r.eq5k));
     pruebaAnterior = {
       prueba: testLabel(prevTest),
       participantes: prevResults.results.length,
-      ritmoMedio: fmtPace(prevAvgPace),
+      ritmoMedio: fmtPace(mean(prevResults.results.map((r) => r.pace))),
       ritmoEquivalente5KMedio: fmtPace(prevAvgEq5k),
     };
     const shared = [];
@@ -537,41 +760,274 @@ function buildTestFacts(data, body) {
     };
   }
 
-  const prueba = { mes: current.month, prueba: current.event, distanciaMetros: dist, temporada: data.season };
-  const facts = {
-    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba) para poder comparar pruebas de distinta distancia; un valor negativo indica mejora (menos segundos por kilómetro). Las series de cada corredor se resumen por la media de sus series (igual que en la web); en Test 5K se usa su mejor 5K.",
+  const evolucionDelClub = buildClubEvolution(visible, tests, current);
+
+  const prueba = {
+    mes: current.month,
+    prueba: current.event,
+    distanciaMetros: dist,
+    temporada: data.season,
+    trimestre,
+  };
+  const mediaPrueba = {
+    tiempoMedio: fmtTime(avgTime),
+    ritmoMedio: fmtPace(avgPace),
+    ritmoEquivalente5KMedio: fmtPace(avgEq5k),
+  };
+
+  if (tipo === "cronica") {
+    // La crónica es un texto colectivo: va sin nombres, sin grupos y sin rankings.
+    return {
+      nota: "Datos agregados del club, sin nombres propios ni grupos concretos: la crónica debe hablar del conjunto. Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. No menciones a corredores concretos, ausencias ni retrocesos.",
+      meta: {
+        tipo,
+        titulo: `${current.month} · ${current.event}`,
+        subtitulo: "Crónica para el grupo de WhatsApp",
+        participantes: results.length,
+      },
+      prueba,
+      participantes: results.length,
+      mediaPrueba,
+      pruebaAnterior,
+      progresoVsPruebaAnterior: progreso
+        ? {
+            corredoresComparables: progreso.corredoresComparables,
+            nuevosEnEstaPrueba: progreso.nuevosEnEstaPrueba,
+            cuantosMejoran: progreso.cuantosMejoran,
+            cuantosEmpeoran: progreso.cuantosEmpeoran,
+            cuantosSinCambioRelevante: progreso.cuantosSinCambioRelevante,
+            variacionMediaRitmoEquivalente5KSegundosKm: progreso.variacionMediaRitmoEquivalente5KSegundosKm,
+          }
+        : null,
+      evolucionDelClub,
+    };
+  }
+
+  // Informe general para el entrenador: incluye grupos (sin ranking) y nombres de apoyo.
+  const groupMap = new Map();
+  for (const r of results) {
+    if (!groupMap.has(r.groupTitle)) groupMap.set(r.groupTitle, []);
+    groupMap.get(r.groupTitle).push(r);
+  }
+  const porGrupo = [...groupMap.entries()]
+    .map(([grupo, list]) => {
+      const listEq = mean(list.map((r) => r.eq5k));
+      const prevList = prevResults ? prevResults.results.filter((r) => r.groupTitle === grupo) : [];
+      const prevEq = prevList.length ? mean(prevList.map((r) => r.eq5k)) : null;
+      return {
+        grupo,
+        participantes: list.length,
+        tiempoMedio: fmtTime(mean(list.map((r) => r.seconds))),
+        ritmoMedio: fmtPace(mean(list.map((r) => r.pace))),
+        ritmoEquivalente5KMedio: fmtPace(listEq),
+        variacionVsPruebaAnteriorMismoTipo: prevEq === null ? null : round1(listEq - prevEq),
+        pruebaAnteriorDelGrupo: prevEq === null ? null : testLabel(prevTest),
+      };
+    })
+    .sort((a, b) => naturalGroupCompare(a.grupo, b.grupo));
+
+  const participantNames = new Set(results.map((r) => r.runner));
+  const missing = data.roster.filter((r) => !participantNames.has(r.nombre));
+
+  return {
+    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. Las series de cada corredor se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. Los grupos van en orden natural, sin ranking.",
     meta: {
       tipo,
       titulo: `${current.month} · ${current.event}`,
-      subtitulo: tipo === "informe" ? "Informe para el entrenador" : "Crónica para compartir",
+      subtitulo: "Informe para el entrenador",
       participantes: results.length,
     },
     prueba,
     participantes: results.length,
-    mediaPrueba: {
+    mediaPrueba,
+    porGrupo,
+    pruebaAnterior,
+    progresoVsPruebaAnterior: progreso,
+    evolucionDelClub,
+    ausentes: {
+      total: missing.length,
+      muestra: missing.slice(0, 12).map((r) => `${r.nombre}${r.grupos.length ? ` (${r.grupos.join(", ")})` : ""}`),
+    },
+  };
+}
+
+function buildGroupFacts(data, body) {
+  const monthRaw = clean(body.month);
+  const eventRaw = normalizeEvent(clean(body.event));
+  const groupRaw = clean(body.group);
+  if (!monthRaw || !EVENT_NAMES.includes(eventRaw) || !groupRaw) {
+    throw new HttpError(400, "Indica mes, prueba válida y grupo.");
+  }
+  if (groupRaw.length > 100) throw new HttpError(400, "Nombre de grupo demasiado largo.");
+
+  const visible = data.visible;
+  const tests = listTests(visible);
+  const current = tests.find((t) => t.month.toLowerCase() === monthRaw.toLowerCase() && t.event === eventRaw);
+  if (!current) throw new HttpError(404, "No hay datos para esa prueba.");
+
+  // Solo grupos visibles (el Grupo 7 oculto o cualquier inventado no existe aquí).
+  const allowedGroups = new Set(visible.map((r) => groupTitle(r.group)));
+  const groupLabel = allowedGroups.has(groupRaw)
+    ? groupRaw
+    : allowedGroups.has(groupTitle(groupRaw))
+      ? groupTitle(groupRaw)
+      : "";
+  if (!groupLabel) throw new HttpError(400, "Grupo no válido.");
+
+  const curResults = computeTestResults(visible, current.month, current.event);
+  if (!curResults || !curResults.results.length) throw new HttpError(404, "No hay marcas válidas para esa prueba.");
+  const results = curResults.results.filter((r) => r.groupTitle === groupLabel);
+  if (!results.length) throw new HttpError(404, "Ese grupo no tiene marcas en esa prueba.");
+
+  const dist = curResults.dist;
+  const avgTime = mean(results.map((r) => r.seconds));
+  const avgPace = mean(results.map((r) => r.pace));
+  const avgEq5k = mean(results.map((r) => r.eq5k));
+  const trimestre = results[0].quarter || "";
+
+  // Prueba anterior comparable del mismo grupo y del mismo tipo (series con series; 5K con 5K)
+  const currentIs5K = current.event === "Test 5K";
+  let prevTest = null;
+  let prevList = [];
+  for (let i = tests.length - 1; i >= 0; i--) {
+    const t = tests[i];
+    if (monthOrder(t.month) > monthOrder(current.month)) continue;
+    if (t.key === current.key) continue;
+    if ((t.event === "Test 5K") !== currentIs5K) continue;
+    if (t.month === current.month && (EVENT_ORDER[t.event] ?? 99) >= (EVENT_ORDER[current.event] ?? 99)) continue;
+    const res = computeTestResults(visible, t.month, t.event);
+    if (!res) continue;
+    const list = res.results.filter((r) => r.groupTitle === groupLabel);
+    if (!list.length) continue;
+    prevTest = t;
+    prevList = list;
+    break;
+  }
+
+  let pruebaAnterior = null;
+  let progreso = null;
+  if (prevTest && prevList.length) {
+    const prevAvgEq5k = mean(prevList.map((r) => r.eq5k));
+    pruebaAnterior = {
+      prueba: testLabel(prevTest),
+      participantes: prevList.length,
+      tiempoMedio: fmtTime(mean(prevList.map((r) => r.seconds))),
+      ritmoMedio: fmtPace(mean(prevList.map((r) => r.pace))),
+      ritmoEquivalente5KMedio: fmtPace(prevAvgEq5k),
+    };
+    const prevByKey = new Map(prevList.map((r) => [r.key, r]));
+    const shared = [];
+    for (const r of results) {
+      const p = prevByKey.get(r.key);
+      if (!p) continue;
+      shared.push({
+        nombre: r.runner,
+        ritmoEquivalente5KAnterior: fmtPace(p.eq5k),
+        ritmoEquivalente5KActual: fmtPace(r.eq5k),
+        variacionRitmoEquivalente5KSegundosKm: round1(r.eq5k - p.eq5k),
+      });
+    }
+    const mejoran = shared
+      .filter((s) => s.variacionRitmoEquivalente5KSegundosKm < -0.5)
+      .sort((a, b) => a.variacionRitmoEquivalente5KSegundosKm - b.variacionRitmoEquivalente5KSegundosKm);
+    const empeoran = shared
+      .filter((s) => s.variacionRitmoEquivalente5KSegundosKm > 0.5)
+      .sort((a, b) => b.variacionRitmoEquivalente5KSegundosKm - a.variacionRitmoEquivalente5KSegundosKm);
+    const nuevos = results.filter((r) => !prevByKey.has(r.key)).map((r) => r.runner);
+    progreso = {
+      metrica: "Variación del ritmo equivalente 5K en segundos por km (negativo = mejora)",
+      corredoresComparables: shared.length,
+      nuevosEnEstaPrueba: nuevos.length,
+      nombresNuevosEnEstaPrueba: nuevos,
+      cuantosMejoran: mejoran.length,
+      cuantosEmpeoran: empeoran.length,
+      cuantosSinCambioRelevante: shared.length - mejoran.length - empeoran.length,
+      variacionMediaRitmoEquivalente5KSegundosKm: round1(avgEq5k - prevAvgEq5k),
+      mejoras: mejoran,
+      retrocesos: empeoran,
+    };
+  }
+
+  // Evolución del grupo en la temporada hasta la prueba actual (mismo tipo para variaciones)
+  const currentIdx = tests.findIndex((t) => t.key === current.key);
+  const hasta = tests.slice(0, currentIdx + 1);
+  const serie = [];
+  for (const t of hasta) {
+    const res = computeTestResults(visible, t.month, t.event);
+    if (!res || !res.results.length) continue;
+    const list = res.results.filter((r) => r.groupTitle === groupLabel);
+    if (!list.length) continue;
+    serie.push({
+      label: testLabel(t),
+      tipo: t.event === "Test 5K" ? "Test 5K" : "Series",
+      trimestre: list[0].quarter || "Trimestre sin indicar",
+      eq5k: mean(list.map((r) => r.eq5k)),
+      participantes: list.length,
+      tiempoMedio: fmtTime(mean(list.map((r) => r.seconds))),
+      ritmoMedio: fmtPace(mean(list.map((r) => r.pace))),
+    });
+  }
+  const evolucionPorPrueba = [];
+  const lastByType = {};
+  for (const s of serie) {
+    const prev = lastByType[s.tipo];
+    evolucionPorPrueba.push({
+      prueba: s.label,
+      trimestre: s.trimestre,
+      participantes: s.participantes,
+      tiempoMedio: s.tiempoMedio,
+      ritmoMedio: s.ritmoMedio,
+      ritmoEquivalente5KMedio: fmtPace(s.eq5k),
+      variacionVsAnteriorMismoTipo: prev
+        ? { pruebaAnterior: prev.label, variacionRitmoEquivalente5KSegundosKm: round1(s.eq5k - prev.eq5k) }
+        : null,
+    });
+    lastByType[s.tipo] = s;
+  }
+  const evolucionPorTrimestre = summarizeQuarters(serie);
+
+  // Asistencia: miembros del grupo en la pestaña Corredores que no aparecen en esta prueba
+  const present = new Set(results.map((r) => r.runner));
+  const groupRoster = data.roster.filter((r) => r.grupos.includes(groupLabel));
+  const ausentes = groupRoster.filter((r) => !present.has(r.nombre));
+  const asistencia = {
+    miembrosEnPlantilla: groupRoster.length,
+    participantesEnEstaPrueba: results.length,
+    noVinieron: ausentes.length,
+    porcentajeParticipacion: groupRoster.length
+      ? Math.round(((groupRoster.length - ausentes.length) / groupRoster.length) * 100)
+      : null,
+    nombresNoVinieron: ausentes.slice(0, 12).map((r) => r.nombre),
+  };
+
+  return {
+    nota: "Informe interno de un solo grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. La comparación principal es con la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. El objetivo es el progreso y el apoyo, no la competición ni el ranking.",
+    meta: {
+      tipo: "grupo",
+      titulo: `${current.month} · ${current.event}`,
+      subtitulo: `${groupLabel} · ${results.length} participantes`,
+      grupo: groupLabel,
+      participantes: results.length,
+    },
+    prueba: {
+      mes: current.month,
+      prueba: current.event,
+      distanciaMetros: dist,
+      temporada: data.season,
+      trimestre,
+    },
+    grupo: { nombre: groupLabel, participantes: results.length },
+    mediaGrupo: {
       tiempoMedio: fmtTime(avgTime),
       ritmoMedio: fmtPace(avgPace),
       ritmoEquivalente5KMedio: fmtPace(avgEq5k),
     },
-    top5,
-    porGrupo,
     pruebaAnterior,
     progresoVsPruebaAnterior: progreso,
+    evolucionPorPrueba,
+    evolucionPorTrimestre,
+    asistencia,
   };
-
-  if (tipo === "informe") {
-    const participantNames = new Set(results.map((r) => r.runner));
-    const missing = data.roster.filter((r) => !participantNames.has(r.nombre));
-    facts.ausentes = {
-      total: missing.length,
-      muestra: missing.slice(0, 12).map((r) => `${r.nombre}${r.grupos.length ? ` (${r.grupos.join(", ")})` : ""}`),
-    };
-  } else if (facts.progresoVsPruebaAnterior) {
-    // En la crónica no hace falta el detalle de quienes bajan
-    delete facts.progresoVsPruebaAnterior.mayoresRetrocesos;
-  }
-
-  return facts;
 }
 
 function computeTestResults(records, month, event) {
@@ -607,6 +1063,7 @@ function computeTestResults(records, month, event) {
       runner: p.runner,
       group: p.group,
       groupTitle: groupTitle(p.group),
+      quarter: p.raw[0].quarter || "",
       ...result,
       eq5k: eq5kPace(result.seconds, event),
     });
@@ -635,26 +1092,41 @@ function monthOrder(month) {
   return i === -1 ? 99 : i;
 }
 
+function quarterOrder(quarter) {
+  const m = String(quarter || "").match(/^Trimestre\s*([1-3])$/i);
+  return m ? Number(m[1]) : 9;
+}
+
+function naturalGroupCompare(a, b) {
+  return String(a).localeCompare(String(b), "es", { numeric: true });
+}
+
 function splitOrder(split) {
   const m = String(split).match(/(\d+)/);
   return m ? Number(m[1]) : 99;
 }
 
 // ---------------------------------------------------------------------------
-// Prompts
+// Prompts (sin lenguaje competitivo; el foco es mejorar trimestre a trimestre)
 // ---------------------------------------------------------------------------
 
 function buildPrompt(path, facts) {
   const data = JSON.stringify(facts);
   if (path === "/api/corredor") {
-    return `Eres entrenador de running del club Runners Madrid Río. Escribe un análisis individual para uno de tus corredores a partir de sus datos de la temporada.
+    return `Eres entrenador de running del club Runners Madrid Río. Escribe un análisis individual para uno de tus corredores a partir de sus propios datos de la temporada.
 
-Reglas:
+Enfoque:
+- Esto NO es una competición entre corredores: el objetivo es que cada persona vea su progreso trimestre a trimestre y prueba a prueba respecto a sí misma.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas, pruebas ni nombres; si falta información, dilo con naturalidad.
+- En el JSON solo están los datos de este corredor: no compares con otros corredores, no menciones rankings, podios, puestos ni medias del grupo. Prohibido hablar de "los demás" o de competir.
 - Español de España, tono cercano, motivador y honesto. Habla directamente al corredor ("has...", "tu...").
-- Estructura: un titular breve en **negrita** y después 4 secciones con encabezados en **negrita**: **Evolución**, **Puntos fuertes**, **A mejorar** y **Próximas semanas**. Usa párrafos cortos y listas con guiones ("- ") donde ayude.
-- Cita tiempos y ritmos concretos en formato mm:ss (por ejemplo 04:21 o 04:50 min/km) y compáralos con la media de su grupo cuando aporte valor.
-- Para la evolución usa el ritmo equivalente 5K ("ritmoEquivalente5K" y "variacionRitmoEquivalente5KSegundosKm"): un valor negativo indica mejora. No compares directamente tiempos ni ritmos de pruebas de distinta distancia.
+
+Estructura y estilo:
+- Un titular breve en **negrita** y después 4 secciones con encabezados en **negrita**: **Tu evolución**, **Puntos fuertes**, **A mejorar** y **Próximas semanas**. Párrafos cortos y listas con guiones ("- ") donde ayude.
+- En "Tu evolución", organiza el comentario por trimestres ("trimestres") si hay más de uno y, dentro de cada uno, por pruebas. Cita tiempos y ritmos concretos en formato mm:ss (por ejemplo 04:05 o 04:50 min/km).
+- Para medir progreso usa "variacionRitmoEquivalente5KSegundosKm" (ritmo equivalente 5K): un valor negativo indica mejora. Compara SOLO pruebas del mismo tipo: "variacionVsAnteriorMismoTipo" en cada prueba, "resumen.evolucionPorTipo", "evolucionDentroDelTrimestre" y "respectoTrimestreAnterior" (cada uno tiene "series" y "test5K"; si un tipo aparece como null es que no hay dos pruebas comparables de ese tipo). No compares entre sí un Test 5K y unas series, ni sumes o mezcles sus variaciones.
+- Si solo hay datos de un trimestre, dilo con naturalidad (por ejemplo "de momento solo tenemos datos de este trimestre") y céntrate en la evolución entre sus pruebas. Si solo hay una prueba, no inventes tendencias: comenta ese punto de partida.
+- Si el corredor no hizo todas las pruebas de la temporada ("pruebasNoRealizadas"), menciónalo sin culpar y anímalo a seguir sumando.
 - En "Próximas semanas", da 2 o 3 sugerencias concretas y realistas de entrenamiento (series, ritmo, cuestas, fuerza, descanso) coherentes con sus datos.
 - No hagas diagnósticos ni tratamientos médicos; si aparecen molestias, sugiere consultar a un profesional.
 - Extensión: 220-320 palabras. Sin tablas ni HTML. No menciones el JSON ni estas instrucciones.
@@ -666,16 +1138,46 @@ ${data}`;
   if (facts.meta && facts.meta.tipo === "cronica") {
     return `Eres el entrenador y community manager del club de running Runners Madrid Río. Escribe una crónica breve de una prueba para compartir en el grupo de WhatsApp del club.
 
-Reglas:
+Enfoque:
+- Es un texto colectivo y motivador para el grupo, no una crónica de competición: nada de podios, rankings, puestos ni nombres propios de corredores.
+- No nombres a corredores concretos ni compares grupos entre sí. Habla del club en conjunto ("el club", "el grupo", "muchos de vosotros").
+- Usa SOLO los datos del JSON. No inventes marcas, nombres, fechas ni pruebas.
+
+Qué incluir:
 - Empieza con un titular llamativo con 1 o 2 emojis relacionados con running, río o equipo.
+- Participación total y cómo ha ido el club en conjunto (media del club: tiempo medio y ritmo medio).
+- Si hay prueba anterior comparable, comenta cuántos corredores mejoran y la variación media del ritmo equivalente 5K del club (un valor negativo es mejora).
+- Menciona la evolución del club en el trimestre si aporta ("evolucionDelClub").
+- No hables de ausencias ni de quienes empeoran o retroceden.
+- Termina con una frase de ánimo para el siguiente test. Puedes añadir 1 o 2 hashtags del club (por ejemplo #RunnersMadridRío).
+
+Formato:
 - Español de España, tono ilusionante y cercano. Entre 140 y 220 palabras, en párrafos cortos, con 3 a 6 emojis repartidos.
-- Incluye: participación total, el podio o top 3 (nombre, tiempo y ritmo), la mejor progresión respecto a la prueba anterior si existe, y el grupo con mejor ritmo medio si aporta valor.
-- Si hay datos de la prueba anterior, compara el ritmo equivalente 5K medio del club con el de entonces y comenta cuántos corredores mejoran.
-- Usa SOLO los datos del JSON. No inventes marcas, nombres ni fechas. No hables de ausencias ni de quienes bajan de ritmo.
-- Termina con una frase motivadora para el club. Puedes añadir 1 o 2 hashtags del club (por ejemplo #RunnersMadridRío).
-- Listo para copiar y pegar. Puedes usar **negritas** solo en el titular y guiones si listas el podio. No uses tablas ni HTML. No menciones el JSON ni estas instrucciones.
+- Listo para copiar y pegar. Puedes usar **negritas** solo en el titular y guiones si listas ideas generales. No uses tablas ni HTML. No menciones el JSON ni estas instrucciones.
 
 Datos de la prueba (JSON):
+${data}`;
+  }
+
+  if (path === "/api/grupo") {
+    return `Eres entrenador del club de running Runners Madrid Río. Escribe un informe interno sobre UN GRUPO del club en una prueba concreta, para el entrenador.
+
+Enfoque:
+- El objetivo es ver cómo progresa el grupo trimestre a trimestre y detectar quién necesita apoyo; no es una competición ni un ranking.
+- Usa SOLO los datos del JSON. No inventes marcas, fechas ni nombres; si algo no está, dilo.
+- Español de España, tono profesional, claro y constructivo, hablando al entrenador.
+
+Estructura (encabezados en **negrita**):
+- **Resumen del grupo**: participantes, tiempo medio, ritmo medio y ritmo equivalente 5K medio del grupo en la prueba.
+- **Progreso respecto a la prueba anterior**: si hay prueba anterior comparable del grupo, comenta cuántos miembros mejoran, cuántos empeoran (en "progresoVsPruebaAnterior"), la variación media y quiénes destacan por mejora o por retroceso. Si no la hay, dilo en una frase.
+- **Evolución en el trimestre**: usa "evolucionPorPrueba" y "evolucionPorTrimestre" (el último trimestre es el actual). Compara dentro del mismo tipo (series con series; Test 5K con Test 5K): "evolucionDentroDelTrimestre" y "respectoTrimestreAnterior" separan "series" y "test5K"; un valor negativo indica mejora.
+- **Apoyo individual**: nombra a quienes mejoran y a quienes retroceden (con cifras) y sugiere cómo acompañarles; sin lenguaje competitivo.
+- **Asistencia**: miembros del grupo en plantilla, participantes y quiénes no vinieron ("asistencia"), sin dramatizar.
+- **Propuestas para las próximas semanas**: 3 o 4 sugerencias concretas y realistas de entrenamiento para el grupo (series, cuestas, rodajes, fuerza, recuperación). No des consejos médicos.
+- Cita cifras concretas (participantes, tiempos y ritmos en mm:ss, variaciones en s/km). Las variaciones son del ritmo equivalente 5K: un valor negativo indica mejora. No compares directamente ritmos de pruebas de distinta distancia.
+- Extensión: 280-380 palabras. Sin tablas ni HTML. No menciones el JSON ni estas instrucciones.
+
+Datos del grupo (JSON):
 ${data}`;
   }
 
@@ -683,9 +1185,11 @@ ${data}`;
 
 Reglas:
 - Español de España, tono profesional, claro y directo.
-- Estructura con encabezados en **negrita**: **Resumen del test**, **Por grupos**, **Progreso**, **Ausencias** y **Propuestas para las próximas semanas**. Usa listas con guiones ("- ") donde ayude.
+- Estructura con encabezados en **negrita**: **Resumen del test**, **Por grupos**, **Progreso**, **Evolución en el trimestre**, **Ausencias** y **Propuestas para las próximas semanas**. Usa listas con guiones ("- ") donde ayude.
 - Cita cifras concretas (participantes, tiempos y ritmos en mm:ss, variaciones en s/km). Las variaciones de progreso son del ritmo equivalente 5K: un valor negativo indica mejora. No compares directamente ritmos de pruebas de distinta distancia.
-- En "Progreso", comenta cuántos corredores comparables mejoran, empeoran o siguen igual respecto a la prueba anterior comparable (del mismo tipo: series con series o Test 5K con Test 5K), las mayores mejoras y quiénes retroceden. Si no hay prueba anterior comparable, dilo en una frase y pasa a las propuestas.
+- En "Por grupos", comenta cada grupo con sus participantes, su ritmo equivalente 5K medio y, si existe, su variación frente a la prueba anterior; sin presentarlo como una competición ni un ranking entre grupos.
+- En "Progreso", comenta cuántos corredores comparables mejoran, empeoran o siguen igual respecto a la prueba anterior comparable (del mismo tipo: series con series o Test 5K con Test 5K), las mayores mejoras y quiénes retroceden (para apoyarles). Si no hay prueba anterior comparable, dilo en una frase.
+- En "Evolución en el trimestre", usa "evolucionDelClub.porPrueba" y "evolucionDelClub.trimestres" (el último trimestre es el actual). Compara dentro del mismo tipo (series con series; Test 5K con Test 5K): los campos "series" y "test5K" de "evolucionDentroDelTrimestre" y "respectoTrimestreAnterior" ya lo separan; un valor negativo indica mejora.
 - En "Ausencias", indica el total de corredores visibles que no aparecen en esta prueba y menciona solo algunos nombres de la muestra, sin dramatizar.
 - En "Propuestas", da 3 o 4 sugerencias concretas y realistas de entrenamiento para las próximas semanas a partir de los datos (series, cuestas, rodajes, fuerza, recuperación). No des consejos médicos.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas ni nombres. Si algo no está en los datos, dilo.
@@ -857,14 +1361,7 @@ function checkRateLimit(ip) {
   }
   list.push(now);
   ipHits.set(ip, list);
-  if (ipHits.size > 5000) {
-    const cutoff = now - IP_RATE_WINDOW_MS;
-    for (const [k, times] of ipHits) {
-      if (ipHits.size <= 5000) break;
-      const last = times[times.length - 1] ?? 0;
-      if (last <= cutoff) ipHits.delete(k);
-    }
-  }
+  pruneMap(ipHits, 5000, (times) => (times[times.length - 1] ?? 0) > now - IP_RATE_WINDOW_MS);
   return { allowed: true, retryAfterSeconds: 0 };
 }
 

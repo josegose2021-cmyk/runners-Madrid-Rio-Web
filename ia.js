@@ -1,16 +1,17 @@
-/* Análisis IA · Runners Madrid Río
+/* Panel del entrenador · Runners Madrid Río
    Página estática que habla con el Cloudflare Worker «rmr-club-ia» (Google Sheets + Gemini).
-   La clave de Gemini vive solo en el Worker: aquí no hay ningún secreto. */
+   La clave de Gemini y la clave de entrenador (TRAINER_KEY) viven solo en el Worker.
+   Aquí la clave de entrenador se guarda únicamente en sessionStorage (se borra al cerrar la pestaña). */
 (function () {
   "use strict";
 
   var DEFAULT_IA_URL = "https://rmr-club-ia.josegose2021.workers.dev";
-  var ACCESS_STORAGE_KEY = "rmr_club_access_v1";
-  var ACCESS_CODE = "RMR27";
+  var SESSION_KEY = "rmr_trainer_key_v2";
   var OPTIONS_TIMEOUT_MS = 20000;
   var AI_TIMEOUT_MS = 75000;
+  var VERIFY_TIMEOUT_MS = 15000;
 
-  var PANEL_IDS = {
+  var PANELS = {
     test: {
       loading: "test-loading",
       loadingText: "test-loading-text",
@@ -22,23 +23,25 @@
       meta: "test-result-meta",
       copy: "test-copy",
     },
-    corredor: {
-      loading: "runner-loading",
-      loadingText: "runner-loading-text",
-      error: "runner-error",
-      errorText: "runner-error-text",
-      result: "runner-result",
-      title: "runner-result-title",
-      text: "runner-result-text",
-      meta: "runner-result-meta",
-      copy: "runner-copy",
+    grupo: {
+      loading: "grupo-loading",
+      loadingText: "grupo-loading-text",
+      error: "grupo-error",
+      errorText: "grupo-error-text",
+      result: "grupo-result",
+      title: "grupo-result-title",
+      text: "grupo-result-text",
+      meta: "grupo-result-meta",
+      copy: "grupo-copy",
     },
   };
 
   var state = {
     options: null,
-    busy: { test: null, corredor: false },
-    results: { test: null, corredor: null },
+    key: "",
+    gateBusy: false,
+    busy: { test: null, grupo: false },
+    results: { test: null, grupo: null },
   };
 
   function $(id) {
@@ -50,55 +53,52 @@
     return String(base).replace(/\/+$/, "") + path;
   }
 
-  function storageGet(key) {
+  function sessionGet(key) {
     try {
-      return window.localStorage.getItem(key);
+      return window.sessionStorage.getItem(key);
     } catch (e) {
       return null;
     }
   }
 
-  function storageSet(key, value) {
+  function sessionSet(key, value) {
     try {
-      window.localStorage.setItem(key, value);
+      window.sessionStorage.setItem(key, value);
     } catch (e) {
-      /* almacenamiento no disponible: se pedirá el código en cada visita */
+      /* almacenamiento no disponible: la clave se pedirá en cada recarga */
     }
   }
 
-  /* ------------------------------------------------------------------ acceso */
-
-  function readAccessFromUrl() {
-    var params = new URLSearchParams(window.location.search);
-    var code = params.get("acceso");
-    if (!code) return false;
-    if (code.trim().toUpperCase() !== ACCESS_CODE) return false;
-    storageSet(ACCESS_STORAGE_KEY, "granted");
-    params.delete("acceso");
-    var qs = params.toString();
+  function sessionRemove(key) {
     try {
-      window.history.replaceState(
-        null,
-        "",
-        window.location.pathname + (qs ? "?" + qs : "") + window.location.hash
-      );
+      window.sessionStorage.removeItem(key);
     } catch (e) {
-      /* sin historial: da igual, el código no es sensible */
+      /* nada que borrar */
     }
-    return true;
   }
 
-  function hasAccess() {
-    return storageGet(ACCESS_STORAGE_KEY) === "granted";
+  /* ------------------------------------------------------------------ puerta */
+
+  function showGateError(message) {
+    var error = $("gate-error");
+    error.textContent = message || "";
+    error.hidden = !message;
   }
 
-  function showGate() {
+  function setGateBusy(busy) {
+    state.gateBusy = busy;
+    var btn = $("gate-submit");
+    btn.disabled = busy;
+    btn.textContent = busy ? "Comprobando…" : "Entrar";
+  }
+
+  function showGate(message) {
     $("ia-main").hidden = true;
     $("ia-gate").hidden = false;
-    var input = $("gate-code");
+    showGateError(message || "");
     setTimeout(function () {
       try {
-        input.focus();
+        $("gate-key").focus();
       } catch (e) {}
     }, 30);
   }
@@ -109,27 +109,108 @@
     if (!state.options) loadOptions();
   }
 
-  function bindGate() {
-    $("gate-form").addEventListener("submit", function (event) {
-      event.preventDefault();
-      var input = $("gate-code");
-      var error = $("gate-error");
-      var value = String(input.value || "").trim().toUpperCase();
-      if (value === ACCESS_CODE) {
-        storageSet(ACCESS_STORAGE_KEY, "granted");
-        error.hidden = true;
-        input.value = "";
-        showMain();
-        return;
-      }
-      error.textContent = value
-        ? "Código incorrecto. Revisa el código que te pasó el entrenador."
-        : "Escribe el código de acceso.";
-      error.hidden = false;
+  function resetPanels() {
+    clearPanelFeedback("test");
+    clearPanelFeedback("grupo");
+    setSelectMessage("test-select", "Cargando pruebas…");
+    setSelectMessage("grupo-test-select", "Cargando pruebas…");
+    setSelectMessage("grupo-select", "Cargando grupos…");
+  }
+
+  function lockOut(message) {
+    sessionRemove(SESSION_KEY);
+    state.key = "";
+    state.options = null;
+    resetPanels();
+    showGate(
+      (message || "La clave de entrenador no es válida.") +
+        " Vuelve a escribir la clave de entrenador para entrar."
+    );
+  }
+
+  async function checkKey(key) {
+    var res;
+    try {
+      res = await fetchWithTimeout(
+        apiUrl("/api/entrenador/verificar"),
+        {
+          method: "GET",
+          headers: { "X-Trainer-Key": key, Accept: "application/json" },
+        },
+        VERIFY_TIMEOUT_MS
+      );
+    } catch (err) {
+      return { ok: false, status: 0, message: err && err.message ? err.message : "No se pudo conectar." };
+    }
+    var data = await readJson(res);
+    if (res.ok && data && data.ok !== false) return { ok: true, status: res.status };
+    var message =
+      data && typeof data.error === "string" && data.error
+        ? data.error
+        : "No se pudo comprobar la clave de entrenador (HTTP " + res.status + ").";
+    return { ok: false, status: res.status, message: message };
+  }
+
+  async function onGateSubmit(event) {
+    event.preventDefault();
+    if (state.gateBusy) return;
+    var input = $("gate-key");
+    var key = String(input.value || "").trim();
+    if (!key) {
+      showGateError("Escribe la clave de entrenador.");
+      try {
+        input.focus();
+      } catch (e) {}
+      return;
+    }
+    showGateError("");
+    setGateBusy(true);
+    var result = await checkKey(key);
+    setGateBusy(false);
+    if (result.ok) {
+      state.key = key;
+      sessionSet(SESSION_KEY, key);
+      input.value = "";
+      $("gate-error").hidden = true;
+      showMain();
+      return;
+    }
+    showGateError(result.message);
+    if (result.status === 401) {
       try {
         input.select();
       } catch (e) {}
-    });
+    }
+  }
+
+  async function tryStoredKey() {
+    var stored = sessionGet(SESSION_KEY);
+    if (!stored) {
+      showGate();
+      return;
+    }
+    showGate("");
+    setGateBusy(true);
+    var result = await checkKey(stored);
+    setGateBusy(false);
+    if (result.ok) {
+      state.key = stored;
+      showMain();
+      return;
+    }
+    if (result.status === 401 || result.status === 500) {
+      sessionRemove(SESSION_KEY);
+      showGate(result.message);
+    } else {
+      showGate(result.message + " Vuelve a intentarlo en unos segundos.");
+    }
+  }
+
+  function logout() {
+    sessionRemove(SESSION_KEY);
+    state.key = "";
+    state.options = null;
+    showGate();
   }
 
   /* ------------------------------------------------------------------ red */
@@ -149,7 +230,7 @@
       return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
     } catch (err) {
       if (err && err.name === "AbortError") {
-        throw new Error("El análisis está tardando demasiado. Inténtalo de nuevo en unos segundos.");
+        throw new Error("La petición está tardando demasiado. Inténtalo de nuevo en unos segundos.");
       }
       throw friendlyNetworkError();
     } finally {
@@ -165,17 +246,39 @@
     }
   }
 
-  async function postJson(path, body) {
-    var res = await fetchWithTimeout(
-      apiUrl(path),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(body),
-      },
-      AI_TIMEOUT_MS
-    );
+  async function postTrainer(path, body) {
+    var res;
+    try {
+      res = await fetchWithTimeout(
+        apiUrl(path),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "X-Trainer-Key": state.key,
+          },
+          body: JSON.stringify(body),
+        },
+        AI_TIMEOUT_MS
+      );
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("El análisis está tardando demasiado. Inténtalo de nuevo en unos segundos.");
+      }
+      if (err && /petición está tardando/.test(err.message || "")) {
+        throw new Error("El análisis está tardando demasiado. Inténtalo de nuevo en unos segundos.");
+      }
+      throw friendlyNetworkError();
+    }
     var data = await readJson(res);
+    if (res.status === 401) {
+      var authErr = new Error(
+        (data && typeof data.error === "string" && data.error) || "Clave de entrenador incorrecta."
+      );
+      authErr.auth = true;
+      throw authErr;
+    }
     if (!res.ok || !data || data.ok === false) {
       var message =
         data && typeof data.error === "string" && data.error
@@ -189,7 +292,7 @@
     return data;
   }
 
-  /* ------------------------------------------------------------------ carga inicial */
+  /* ------------------------------------------------------------------ opciones */
 
   function setSelectMessage(id, text) {
     var select = $(id);
@@ -204,23 +307,25 @@
   function syncButtons() {
     var hasOptions = !!state.options;
     var testSelect = $("test-select");
-    var runnerSelect = $("runner-select");
+    var grupoTestSelect = $("grupo-test-select");
+    var grupoSelect = $("grupo-select");
     var testBusy = !!state.busy.test;
-    var runnerBusy = !!state.busy.corredor;
+    var grupoBusy = !!state.busy.grupo;
 
     testSelect.disabled = !hasOptions || testBusy;
     $("btn-cronica").disabled = !hasOptions || testBusy || !testSelect.value;
     $("btn-informe").disabled = !hasOptions || testBusy || !testSelect.value;
 
-    runnerSelect.disabled = !hasOptions || runnerBusy;
-    $("btn-corredor").disabled = !hasOptions || runnerBusy || !runnerSelect.value;
+    grupoTestSelect.disabled = !hasOptions || grupoBusy;
+    grupoSelect.disabled = !hasOptions || grupoBusy;
+    $("btn-grupo").disabled = !hasOptions || grupoBusy || !grupoTestSelect.value || !grupoSelect.value;
   }
 
-  function fillTestSelect(tests) {
-    var select = $("test-select");
+  function fillTestSelect(id, tests) {
+    var select = $(id);
     select.innerHTML = "";
     if (!tests.length) {
-      setSelectMessage("test-select", "No hay pruebas disponibles");
+      setSelectMessage(id, "No hay pruebas disponibles");
       return;
     }
     tests.forEach(function (t) {
@@ -233,22 +338,24 @@
     });
     // Por defecto, la última prueba de la temporada (la más reciente)
     select.value = tests[tests.length - 1].month + "||" + tests[tests.length - 1].event;
+    select.disabled = false;
   }
 
-  function fillRunnerSelect(runners) {
-    var select = $("runner-select");
+  function fillGroupSelect(groups) {
+    var select = $("grupo-select");
     select.innerHTML = "";
     var placeholder = document.createElement("option");
     placeholder.value = "";
-    placeholder.textContent = "Elige un corredor/a…";
+    placeholder.textContent = "Elige un grupo…";
     select.appendChild(placeholder);
-    runners.forEach(function (r) {
+    groups.forEach(function (g) {
       var option = document.createElement("option");
-      option.value = r.runner + "||" + r.group;
-      option.textContent = r.runner + " · " + r.groupLabel;
+      option.value = g;
+      option.textContent = g;
       select.appendChild(option);
     });
     select.value = "";
+    select.disabled = false;
   }
 
   async function loadOptions() {
@@ -256,7 +363,8 @@
     var errorText = $("options-error-text");
     errorBox.hidden = true;
     setSelectMessage("test-select", "Cargando pruebas…");
-    setSelectMessage("runner-select", "Cargando corredores…");
+    setSelectMessage("grupo-test-select", "Cargando pruebas…");
+    setSelectMessage("grupo-select", "Cargando grupos…");
     syncButtons();
 
     try {
@@ -270,16 +378,17 @@
         throw new Error(
           data && typeof data.error === "string" && data.error
             ? data.error
-            : "No se pudieron cargar las pruebas y los corredores (HTTP " + res.status + ")."
+            : "No se pudieron cargar las pruebas y los grupos (HTTP " + res.status + ")."
         );
       }
-      if (!Array.isArray(data.tests) || !Array.isArray(data.runners)) {
+      if (!Array.isArray(data.tests) || !Array.isArray(data.groups)) {
         throw new Error("Respuesta no válida del servidor de análisis.");
       }
       state.options = data;
       if (data.season) $("season-label").textContent = data.season;
-      fillTestSelect(data.tests);
-      fillRunnerSelect(data.runners);
+      fillTestSelect("test-select", data.tests);
+      fillTestSelect("grupo-test-select", data.tests);
+      fillGroupSelect(data.groups);
       syncButtons();
     } catch (err) {
       var base = err && err.message ? err.message : "No se pudieron cargar los datos.";
@@ -287,7 +396,8 @@
         base + " Si acabas de publicar el Worker, espera un minuto y pulsa «Reintentar».";
       errorBox.hidden = false;
       setSelectMessage("test-select", "No disponible");
-      setSelectMessage("runner-select", "No disponible");
+      setSelectMessage("grupo-test-select", "No disponible");
+      setSelectMessage("grupo-select", "No disponible");
       syncButtons();
     }
   }
@@ -295,7 +405,7 @@
   /* ------------------------------------------------------------------ resultados */
 
   function showPanelLoading(panel, message) {
-    var ids = PANEL_IDS[panel];
+    var ids = PANELS[panel];
     $(ids.error).hidden = true;
     $(ids.result).hidden = true;
     $(ids.loadingText).textContent = message;
@@ -303,7 +413,7 @@
   }
 
   function showPanelError(panel, message) {
-    var ids = PANEL_IDS[panel];
+    var ids = PANELS[panel];
     $(ids.loading).hidden = true;
     $(ids.result).hidden = true;
     $(ids.errorText).textContent = message;
@@ -311,7 +421,7 @@
   }
 
   function clearPanelFeedback(panel) {
-    var ids = PANEL_IDS[panel];
+    var ids = PANELS[panel];
     $(ids.loading).hidden = true;
     $(ids.error).hidden = true;
     $(ids.result).hidden = true;
@@ -319,13 +429,13 @@
   }
 
   function resetCopyButton(panel) {
-    var btn = $(PANEL_IDS[panel].copy);
+    var btn = $(PANELS[panel].copy);
     var label = btn.querySelector("span");
     if (label) label.textContent = "Copiar";
   }
 
   function renderResult(panel, title, text, meta) {
-    var ids = PANEL_IDS[panel];
+    var ids = PANELS[panel];
     state.results[panel] = { title: title, text: text, meta: meta };
     $(ids.loading).hidden = true;
     $(ids.error).hidden = true;
@@ -362,7 +472,14 @@
 
     function flushList() {
       if (!inList) return;
-      html += "<ul>" + listItems.map(function (li) { return "<li>" + li + "</li>"; }).join("") + "</ul>";
+      html +=
+        "<ul>" +
+        listItems
+          .map(function (li) {
+            return "<li>" + li + "</li>";
+          })
+          .join("") +
+        "</ul>";
       listItems = [];
       inList = false;
     }
@@ -424,7 +541,7 @@
         ok = false;
       }
     }
-    var btn = $(PANEL_IDS[panel].copy);
+    var btn = $(PANELS[panel].copy);
     var label = btn.querySelector("span");
     if (label) label.textContent = ok ? "¡Copiado!" : "No se pudo copiar";
     clearTimeout(btn._copyTimer);
@@ -458,38 +575,50 @@
 
   /* ------------------------------------------------------------------ acciones */
 
+  function splitSelectValue(raw) {
+    var sep = String(raw || "").indexOf("||");
+    if (sep < 0) return null;
+    return { month: raw.slice(0, sep), event: raw.slice(sep + 2) };
+  }
+
   async function runTest(tipo) {
     if (state.busy.test || !state.options) return;
-    var select = $("test-select");
-    var raw = select.value;
-    if (!raw) return;
-    var sep = raw.indexOf("||");
-    var month = raw.slice(0, sep);
-    var event = raw.slice(sep + 2);
+    var parsed = splitSelectValue($("test-select").value);
+    if (!parsed) return;
     var isInforme = tipo === "informe";
-    var label = isInforme ? "Informe para el entrenador" : "Crónica para WhatsApp";
+    var heading = isInforme ? "Informe del test" : "Crónica para WhatsApp";
+    var label = parsed.month + " · " + parsed.event;
 
     state.busy.test = tipo;
     syncButtons();
     showPanelLoading(
       "test",
-      (isInforme ? "Redactando el informe" : "Redactando la crónica") + " de " + month + " · " + event + "…"
+      (isInforme ? "Redactando el informe" : "Redactando la crónica") + " de " + label + "…"
     );
 
     try {
-      var data = await postJson("/api/test", {
-        month: month,
-        event: event,
+      var data = await postTrainer("/api/test", {
+        month: parsed.month,
+        event: parsed.event,
         tipo: isInforme ? "informe" : "cronica",
       });
-      var participantes = data.meta && Number(data.meta.participantes);
+      var meta = data.meta || {};
+      var participantes = Number(meta.participantes);
       renderResult(
         "test",
-        label + " · " + month + " · " + event,
+        heading + " · " + (meta.titulo || label),
         data.text,
-        metaLine(participantes > 0 ? participantes : 0, participantes === 1 ? "corredor" : "corredores", data)
+        metaLine(
+          participantes > 0 ? participantes : 0,
+          participantes === 1 ? "corredor" : "corredores",
+          data
+        )
       );
     } catch (err) {
+      if (err && err.auth) {
+        lockOut(err.message);
+        return;
+      }
       showPanelError("test", err && err.message ? err.message : "No se pudo generar el análisis.");
     } finally {
       state.busy.test = null;
@@ -497,37 +626,47 @@
     }
   }
 
-  async function runRunner() {
-    if (state.busy.corredor || !state.options) return;
-    var select = $("runner-select");
-    var raw = select.value;
-    if (!raw) {
-      showPanelError("corredor", "Elige primero un corredor/a de la lista.");
+  async function runGrupo() {
+    if (state.busy.grupo || !state.options) return;
+    var parsed = splitSelectValue($("grupo-test-select").value);
+    var group = $("grupo-select").value;
+    if (!parsed) return;
+    if (!group) {
+      showPanelError("grupo", "Elige primero un grupo de la lista.");
       return;
     }
-    var sep = raw.indexOf("||");
-    var runner = raw.slice(0, sep);
-    var group = raw.slice(sep + 2);
+    var label = parsed.month + " · " + parsed.event;
 
-    state.busy.corredor = true;
+    state.busy.grupo = true;
     syncButtons();
-    showPanelLoading("corredor", "Analizando las marcas de " + runner + "…");
+    showPanelLoading("grupo", "Analizando " + group + " en " + label + "…");
 
     try {
-      var data = await postJson("/api/corredor", { runner: runner, group: group });
+      var data = await postTrainer("/api/grupo", {
+        month: parsed.month,
+        event: parsed.event,
+        group: group,
+      });
       var meta = data.meta || {};
-      var title = "Análisis de " + (meta.titulo || runner) + (meta.subtitulo ? " · " + meta.subtitulo : "");
-      var pruebas = Number(meta.pruebas);
+      var participantes = Number(meta.participantes);
       renderResult(
-        "corredor",
-        title,
+        "grupo",
+        (meta.grupo || group) + " · " + (meta.titulo || label),
         data.text,
-        metaLine(pruebas > 0 ? pruebas : 0, pruebas === 1 ? "prueba" : "pruebas", data)
+        metaLine(
+          participantes > 0 ? participantes : 0,
+          participantes === 1 ? "corredor" : "corredores",
+          data
+        )
       );
     } catch (err) {
-      showPanelError("corredor", err && err.message ? err.message : "No se pudo generar el análisis.");
+      if (err && err.auth) {
+        lockOut(err.message);
+        return;
+      }
+      showPanelError("grupo", err && err.message ? err.message : "No se pudo generar el análisis.");
     } finally {
-      state.busy.corredor = false;
+      state.busy.grupo = false;
       syncButtons();
     }
   }
@@ -535,36 +674,37 @@
   /* ------------------------------------------------------------------ pestañas */
 
   function setTab(tab) {
-    if (tab !== "test" && tab !== "corredor") return;
+    if (tab !== "test" && tab !== "grupo") return;
     var isTest = tab === "test";
     $("tab-test").setAttribute("aria-selected", isTest ? "true" : "false");
-    $("tab-corredor").setAttribute("aria-selected", isTest ? "false" : "true");
+    $("tab-grupo").setAttribute("aria-selected", isTest ? "false" : "true");
     $("panel-test").hidden = !isTest;
-    $("panel-corredor").hidden = isTest;
+    $("panel-grupo").hidden = isTest;
   }
 
   function bindTabs() {
     $("tab-test").addEventListener("click", function () {
       setTab("test");
     });
-    $("tab-corredor").addEventListener("click", function () {
-      setTab("corredor");
+    $("tab-grupo").addEventListener("click", function () {
+      setTab("grupo");
     });
     var tabs = document.querySelector(".ia-tabs");
     if (!tabs) return;
     tabs.addEventListener("keydown", function (event) {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      var next = $("tab-test").getAttribute("aria-selected") === "true" ? "corredor" : "test";
+      var next = $("tab-test").getAttribute("aria-selected") === "true" ? "grupo" : "test";
       event.preventDefault();
       setTab(next);
-      $(next === "test" ? "tab-test" : "tab-corredor").focus();
+      $(next === "test" ? "tab-test" : "tab-grupo").focus();
     });
   }
 
   /* ------------------------------------------------------------------ inicio */
 
   function init() {
-    bindGate();
+    $("gate-form").addEventListener("submit", onGateSubmit);
+    $("btn-salir").addEventListener("click", logout);
     bindTabs();
 
     $("btn-cronica").addEventListener("click", function () {
@@ -573,28 +713,30 @@
     $("btn-informe").addEventListener("click", function () {
       runTest("informe");
     });
-    $("btn-corredor").addEventListener("click", runRunner);
+    $("btn-grupo").addEventListener("click", runGrupo);
 
     $("test-select").addEventListener("change", function () {
       clearPanelFeedback("test");
       syncButtons();
     });
-    $("runner-select").addEventListener("change", function () {
-      clearPanelFeedback("corredor");
+    $("grupo-test-select").addEventListener("change", function () {
+      clearPanelFeedback("grupo");
+      syncButtons();
+    });
+    $("grupo-select").addEventListener("change", function () {
+      clearPanelFeedback("grupo");
       syncButtons();
     });
 
     $("test-copy").addEventListener("click", function () {
       copyPanelText("test");
     });
-    $("runner-copy").addEventListener("click", function () {
-      copyPanelText("corredor");
+    $("grupo-copy").addEventListener("click", function () {
+      copyPanelText("grupo");
     });
     $("options-retry").addEventListener("click", loadOptions);
 
-    var granted = readAccessFromUrl() || hasAccess();
-    if (granted) showMain();
-    else showGate();
+    tryStoredKey();
   }
 
   if (document.readyState === "loading") {

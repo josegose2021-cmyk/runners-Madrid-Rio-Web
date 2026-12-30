@@ -1,7 +1,25 @@
-// Worker de análisis con IA para la web del club Runners Madrid Río (v2).
+// Worker de análisis con IA para la web del club Runners Madrid Río (v4).
 //
 // Cloudflare Worker sin dependencias: se puede pegar tal cual en el editor del
 // dashboard de Cloudflare (Workers & Pages > rmr-club-ia > Edit code).
+//
+// Novedades v4:
+//   - Criterio del entrenador en las series: "ir de menos a más" (empezar algo más
+//     contenido y acabar con las últimas repeticiones más rápidas). Los prompts ya
+//     no dejan que la IA imponga "clavar los tiempos desde la primera repetición".
+//   - Los datos enviados a la IA incluyen el patrón de series por corredor
+//     ("patronDeSeries") y su resumen por grupo y por club
+//     ("patronDeSeriesDelGrupo", "patronDeSeriesDelClub" y "patronDeSeries" en cada
+//     grupo del informe general).
+//   - PROMPT_VERSION pasa a "club-ia-v3": los análisis cacheados se regeneran con
+//     el nuevo criterio (los que ya existían en caché se sustituyen solos).
+//
+// Novedades v3:
+//   - Pide a Gemini un nivel de razonamiento bajo (generation_config.thinking_level = "low"),
+//     porque estos textos son cortos y con el nivel alto por defecto tardaba demasiado.
+//   - Espera hasta 30 s al modelo principal; si tarda o falla de forma recuperable
+//     (timeout, sobrecarga, modelo no disponible, cuota del modelo), reintenta hasta 22 s
+//     con un modelo más rápido (GEMINI_FALLBACK_MODEL, por defecto "gemini-3.5-flash-lite").
 //
 // Qué hace:
 //   - Lee la hoja «Runners Madrid Río - Datos» (pestañas Resultados y Corredores).
@@ -22,6 +40,8 @@
 //   GEMINI_API_KEY       (obligatorio, secreto)  clave de Google AI Studio
 //   TRAINER_KEY          (obligatorio, secreto)  clave del panel del entrenador (no usar RMR27)
 //   GEMINI_MODEL         (opcional)              por defecto "gemini-helium"
+//   GEMINI_THINKING_LEVEL(opcional)              "low" por defecto (minimal|low|medium|high|xhigh; "none" lo desactiva)
+//   GEMINI_FALLBACK_MODEL(opcional)              "gemini-3.5-flash-lite" por defecto (vacío lo desactiva)
 //   SHEET_ID             (opcional)              hoja del club
 //   CACHE_TTL_SECONDS    (opcional)              caché de la hoja, 60 s
 //   ALLOWED_ORIGINS      (opcional)              "*" por defecto, o lista separada por comas
@@ -39,8 +59,12 @@
 const DEFAULT_SHEET_ID = "1Yz4bLaoBl0P3KL4e_9V6oLGqvi0_w_l_K3cc9zDFB4g";
 const DEFAULT_CACHE_TTL_SECONDS = 60;
 const DEFAULT_GEMINI_MODEL = "gemini-helium";
+const DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_THINKING_LEVEL = "low";
+const THINKING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const GEMINI_TIMEOUT_MS = 55000;
+const GEMINI_TIMEOUT_MS = 30000;
+const GEMINI_FALLBACK_TIMEOUT_MS = 22000;
 const FETCH_TIMEOUT_MS = 15000;
 const MAX_BODY_LENGTH = 8192;
 const MAX_PROMPT_LENGTH = 36000;
@@ -50,7 +74,7 @@ const IP_RATE_LIMIT = 20;
 const IP_RATE_WINDOW_MS = 60 * 1000;
 const TRAINER_FAIL_LIMIT = 8;
 const TRAINER_FAIL_WINDOW_MS = 15 * 60 * 1000;
-const PROMPT_VERSION = "club-ia-v2";
+const PROMPT_VERSION = "club-ia-v3";
 const TRAINER_PATHS = new Set(["/api/test", "/api/grupo"]);
 const PUBLIC_ACCESS_CODE = "RMR27";
 
@@ -59,6 +83,9 @@ const EVENT_ORDER = { "Test 5K": 1, "Series 900m": 2, "Series 950m": 3, "Series 
 const DISTANCES = { "Test 5K": 5000, "Series 900m": 900, "Series 950m": 950, "Series 1000m": 1000, "Series 1350m": 1350 };
 // Mismo orden de meses que usa la web (curso escolar: octubre -> septiembre).
 const MONTH_ORDER = ["octubre", "noviembre", "diciembre", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre"];
+// Criterio del entrenador para las series (se incluye en los prompts de la IA).
+const SERIES_CRITERION =
+  'Criterio del entrenador sobre las series: la idea es ir de menos a más, es decir, empezar algo más contenido y hacer las últimas repeticiones más rápidas que las primeras. No propongas como objetivo "clavar" o repetir el mismo tiempo desde la primera repetición. Si propones entrenamientos de series, plantéalos con esa progresión (de menos a más).';
 
 let sheetCache = { data: null, at: 0, sheetId: "" };
 const aiCache = new Map();
@@ -97,7 +124,7 @@ export default {
           return json({
             ok: true,
             service: "rmr-club-ia",
-            version: 2,
+            version: 4,
             descripcion: "Análisis con IA de Runners Madrid Río (datos de Google Sheets + Gemini)",
             endpoints: {
               health: "GET /api/health",
@@ -474,6 +501,7 @@ function buildRunnerFacts(data, body) {
         .slice()
         .sort((a, b) => splitOrder(a.split) - splitOrder(b.split))
         .map((r) => ({ serie: r.split, tiempo: fmtTime(r.seconds) }));
+      item.patronDeSeries = seriesPatternOf(rows);
     }
 
     usedKeys.add(`${t.month}|${t.event}`);
@@ -523,7 +551,7 @@ function buildRunnerFacts(data, body) {
   const allEv = evolutionByType(pruebas.map((p) => ({ label: p.item.prueba, tipo: p.tipo, eq5k: p.eq5k })));
 
   return {
-    nota: "Datos solo de este corredor: no hay comparaciones con otros corredores ni con medias de grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba); un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. La comparación principal es entre pruebas del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres.",
+    nota: "Datos solo de este corredor: no hay comparaciones con otros corredores ni con medias de grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba); un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. La comparación principal es entre pruebas del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeries, variacionPrimeraAUltimaSegundos positivo = la última fue más rápida que la primera.",
     meta: {
       tipo: "corredor",
       titulo: runner,
@@ -822,6 +850,7 @@ function buildTestFacts(data, body) {
         ritmoEquivalente5KMedio: fmtPace(listEq),
         variacionVsPruebaAnteriorMismoTipo: prevEq === null ? null : round1(listEq - prevEq),
         pruebaAnteriorDelGrupo: prevEq === null ? null : testLabel(prevTest),
+        patronDeSeries: summarizeSeriesPatterns(list),
       };
     })
     .sort((a, b) => naturalGroupCompare(a.grupo, b.grupo));
@@ -830,7 +859,7 @@ function buildTestFacts(data, body) {
   const missing = data.roster.filter((r) => !participantNames.has(r.nombre));
 
   return {
-    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. Las series de cada corredor se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. Los grupos van en orden natural, sin ranking.",
+    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. Las series de cada corredor se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. Los grupos van en orden natural, sin ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelClub y en el patronDeSeries de cada grupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera.",
     meta: {
       tipo,
       titulo: `${current.month} · ${current.event}`,
@@ -843,6 +872,7 @@ function buildTestFacts(data, body) {
     porGrupo,
     pruebaAnterior,
     progresoVsPruebaAnterior: progreso,
+    patronDeSeriesDelClub: summarizeSeriesPatterns(results),
     evolucionDelClub,
     ausentes: {
       total: missing.length,
@@ -1001,7 +1031,7 @@ function buildGroupFacts(data, body) {
   };
 
   return {
-    nota: "Informe interno de un solo grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. La comparación principal es con la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. El objetivo es el progreso y el apoyo, no la competición ni el ranking.",
+    nota: "Informe interno de un solo grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. La comparación principal es con la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. El objetivo es el progreso y el apoyo, no la competición ni el ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelGrupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera.",
     meta: {
       tipo: "grupo",
       titulo: `${current.month} · ${current.event}`,
@@ -1024,6 +1054,7 @@ function buildGroupFacts(data, body) {
     },
     pruebaAnterior,
     progresoVsPruebaAnterior: progreso,
+    patronDeSeriesDelGrupo: summarizeSeriesPatterns(results),
     evolucionPorPrueba,
     evolucionPorTrimestre,
     asistencia,
@@ -1056,6 +1087,7 @@ function computeTestResults(records, month, event) {
         pace: (meanSeconds * 1000) / dist,
         rows: p.raw.length,
         bestSeconds: Math.min(...p.raw.map((r) => r.seconds)),
+        seriesPattern: seriesPatternOf(p.raw),
       };
     }
     results.push({
@@ -1117,6 +1149,7 @@ function buildPrompt(path, facts) {
 
 Enfoque:
 - Esto NO es una competición entre corredores: el objetivo es que cada persona vea su progreso trimestre a trimestre y prueba a prueba respecto a sí misma.
+- ${SERIES_CRITERION} En cada prueba de series, el JSON trae "patronDeSeries" (primeraSerie, ultimaSerie, variacionPrimeraAUltimaSegundos —positivo = la última fue más rápida—, tendencia y pasosMasRapidos/pasosMasLentos): úsalo para valorar si el corredor fue de menos a más; si lo fue, refuérzalo; si fue "de más a menos" o "similar", coméntalo sin dramatizar y sugiere empezar más suave para acabar más fuerte.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas, pruebas ni nombres; si falta información, dilo con naturalidad.
 - En el JSON solo están los datos de este corredor: no compares con otros corredores, no menciones rankings, podios, puestos ni medias del grupo. Prohibido hablar de "los demás" o de competir.
 - Español de España, tono cercano, motivador y honesto. Habla directamente al corredor ("has...", "tu...").
@@ -1127,7 +1160,7 @@ Estructura y estilo:
 - Para medir progreso usa "variacionRitmoEquivalente5KSegundosKm" (ritmo equivalente 5K): un valor negativo indica mejora. Compara SOLO pruebas del mismo tipo: "variacionVsAnteriorMismoTipo" en cada prueba, "resumen.evolucionPorTipo", "evolucionDentroDelTrimestre" y "respectoTrimestreAnterior" (cada uno tiene "series" y "test5K"; si un tipo aparece como null es que no hay dos pruebas comparables de ese tipo). No compares entre sí un Test 5K y unas series, ni sumes o mezcles sus variaciones.
 - Si solo hay datos de un trimestre, dilo con naturalidad (por ejemplo "de momento solo tenemos datos de este trimestre") y céntrate en la evolución entre sus pruebas. Si solo hay una prueba, no inventes tendencias: comenta ese punto de partida.
 - Si el corredor no hizo todas las pruebas de la temporada ("pruebasNoRealizadas"), menciónalo sin culpar y anímalo a seguir sumando.
-- En "Próximas semanas", da 2 o 3 sugerencias concretas y realistas de entrenamiento (series, ritmo, cuestas, fuerza, descanso) coherentes con sus datos.
+- En "Próximas semanas", da 2 o 3 sugerencias concretas y realistas de entrenamiento (series, ritmo, cuestas, fuerza, descanso) coherentes con sus datos. Si propones series, que sean con progresión de menos a más.
 - No hagas diagnósticos ni tratamientos médicos; si aparecen molestias, sugiere consultar a un profesional.
 - Extensión: 220-320 palabras. Sin tablas ni HTML. No menciones el JSON ni estas instrucciones.
 
@@ -1149,6 +1182,7 @@ Qué incluir:
 - Si hay prueba anterior comparable, comenta cuántos corredores mejoran y la variación media del ritmo equivalente 5K del club (un valor negativo es mejora).
 - Menciona la evolución del club en el trimestre si aporta ("evolucionDelClub").
 - No hables de ausencias ni de quienes empeoran o retroceden.
+- Si mencionas las series o propones entrenamientos, ten en cuenta el criterio del entrenador: en las series se va de menos a más (no se busca clavar el mismo tiempo desde la primera repetición).
 - Termina con una frase de ánimo para el siguiente test. Puedes añadir 1 o 2 hashtags del club (por ejemplo #RunnersMadridRío).
 
 Formato:
@@ -1164,6 +1198,7 @@ ${data}`;
 
 Enfoque:
 - El objetivo es ver cómo progresa el grupo trimestre a trimestre y detectar quién necesita apoyo; no es una competición ni un ranking.
+- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelGrupo" (cuántos corredores fueron de menos a más, similares o de más a menos, y la variación media primera→última): úsalo al comentar las series del grupo. En "Propuestas para las próximas semanas", si propones series, que sean con progresión de menos a más.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas ni nombres; si algo no está, dilo.
 - Español de España, tono profesional, claro y constructivo, hablando al entrenador.
 
@@ -1185,6 +1220,7 @@ ${data}`;
 
 Reglas:
 - Español de España, tono profesional, claro y directo.
+- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelClub" (resumen del club) y "patronDeSeries" en cada grupo de "porGrupo": úsalos si aportan (cuántos corredores van de menos a más, similares o de más a menos). En "Propuestas", si propones series, que sean con progresión de menos a más.
 - Estructura con encabezados en **negrita**: **Resumen del test**, **Por grupos**, **Progreso**, **Evolución en el trimestre**, **Ausencias** y **Propuestas para las próximas semanas**. Usa listas con guiones ("- ") donde ayude.
 - Cita cifras concretas (participantes, tiempos y ritmos en mm:ss, variaciones en s/km). Las variaciones de progreso son del ritmo equivalente 5K: un valor negativo indica mejora. No compares directamente ritmos de pruebas de distinta distancia.
 - En "Por grupos", comenta cada grupo con sus participantes, su ritmo equivalente 5K medio y, si existe, su variación frente a la prueba anterior; sin presentarlo como una competición ni un ranking entre grupos.
@@ -1222,26 +1258,26 @@ function extractInteractionText(data) {
   return text.trim();
 }
 
-function buildAbortSignal() {
+function buildAbortSignal(timeoutMs) {
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : GEMINI_TIMEOUT_MS;
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    return AbortSignal.timeout(GEMINI_TIMEOUT_MS);
+    return AbortSignal.timeout(ms);
   }
   return undefined;
 }
 
-async function callGemini(prompt, env) {
-  const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
-  if (!apiKey) {
-    return {
-      status: 500,
-      body: {
-        error:
-          "El análisis con IA requiere configurar GEMINI_API_KEY en las variables y secretos del Worker (Cloudflare → Worker → Settings → Variables and Secrets).",
-      },
-    };
-  }
-  const configuredModel = typeof env.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
-  const model = configuredModel || DEFAULT_GEMINI_MODEL;
+function resolveThinkingLevel(env) {
+  const raw = env && typeof env.GEMINI_THINKING_LEVEL === "string" ? env.GEMINI_THINKING_LEVEL.trim().toLowerCase() : "";
+  if (!raw) return DEFAULT_THINKING_LEVEL;
+  if (THINKING_LEVELS.has(raw)) return raw;
+  if (raw === "none" || raw === "off" || raw === "false") return "";
+  return DEFAULT_THINKING_LEVEL;
+}
+
+// Una llamada a Gemini (Interactions API). Devuelve { ok:true, text } o { ok:false, retriable, status, body }.
+async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
+  const payload = { model, input: prompt, store: false };
+  if (thinkingLevel) payload.generation_config = { thinking_level: thinkingLevel };
 
   let response;
   try {
@@ -1253,20 +1289,25 @@ async function callGemini(prompt, env) {
         "x-goog-api-key": apiKey,
         "User-Agent": "aistudio-build",
       },
-      body: JSON.stringify({ model, input: prompt, store: false }),
-      signal: buildAbortSignal(),
+      body: JSON.stringify(payload),
+      signal: buildAbortSignal(timeoutMs),
     });
   } catch (err) {
     const aborted = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    console.error("rmr-club-ia Gemini connection error:", err instanceof Error ? err.message : err);
-    return {
-      status: aborted ? 504 : 502,
-      body: {
-        error: aborted
-          ? "Gemini tardó demasiado en responder. Inténtalo de nuevo en unos segundos."
-          : "No se pudo conectar con el servicio de Gemini. Inténtalo de nuevo en unos segundos.",
-      },
-    };
+    console.error(`rmr-club-ia Gemini connection error (${model}):`, err instanceof Error ? err.message : err);
+    return aborted
+      ? {
+          ok: false,
+          retriable: true,
+          status: 504,
+          body: { error: "Gemini tardó demasiado en responder. Inténtalo de nuevo en unos segundos." },
+        }
+      : {
+          ok: false,
+          retriable: true,
+          status: 502,
+          body: { error: "No se pudo conectar con el servicio de Gemini. Inténtalo de nuevo en unos segundos." },
+        };
   }
 
   let data = null;
@@ -1282,18 +1323,10 @@ async function callGemini(prompt, env) {
     const apiMessage = apiError && typeof apiError === "object" ? String(apiError.message ?? "") : "";
     const haystack = `${apiStatus} ${apiMessage}`;
 
-    if (response.status === 429 || /RESOURCE_EXHAUSTED/i.test(haystack)) {
+    if (response.status === 401 || response.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|API key not valid/i.test(haystack)) {
       return {
-        status: 429,
-        body: { error: "Se alcanzó el límite temporal de Gemini. Espera unos segundos e inténtalo de nuevo." },
-      };
-    }
-    if (
-      response.status === 401 ||
-      response.status === 403 ||
-      /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|API key not valid/i.test(haystack)
-    ) {
-      return {
+        ok: false,
+        retriable: false,
         status: 403,
         body: {
           error:
@@ -1301,9 +1334,20 @@ async function callGemini(prompt, env) {
         },
       };
     }
+    if (response.status === 400) {
+      console.error("rmr-club-ia Gemini bad request:", apiStatus, apiMessage.slice(0, 300));
+      return {
+        ok: false,
+        retriable: false,
+        status: 400,
+        body: { error: "Gemini rechazó la solicitud. Revisa la variable GEMINI_MODEL del Worker." },
+      };
+    }
     if (response.status === 404 || /NOT_FOUND|not found/i.test(haystack)) {
       console.error("rmr-club-ia Gemini model not found:", model, response.status);
       return {
+        ok: false,
+        retriable: true,
         status: 502,
         body: {
           error:
@@ -1311,23 +1355,68 @@ async function callGemini(prompt, env) {
         },
       };
     }
-    if (response.status === 400) {
-      console.error("rmr-club-ia Gemini bad request:", apiStatus, apiMessage.slice(0, 300));
+    if (response.status === 429 || /RESOURCE_EXHAUSTED/i.test(haystack)) {
       return {
-        status: 400,
-        body: { error: "Gemini rechazó la solicitud. Revisa la variable GEMINI_MODEL del Worker." },
+        ok: false,
+        retriable: true,
+        status: 429,
+        body: { error: "Se alcanzó el límite temporal de Gemini. Espera unos segundos e inténtalo de nuevo." },
       };
     }
-    console.error("rmr-club-ia Gemini error:", response.status, apiMessage.slice(0, 300));
-    return { status: 502, body: { error: "No se pudo generar el análisis con IA." } };
+    console.error(`rmr-club-ia Gemini error (${model}):`, response.status, apiMessage.slice(0, 300));
+    return {
+      ok: false,
+      retriable: true,
+      status: 502,
+      body: { error: "No se pudo generar el análisis con IA." },
+    };
   }
 
   const text = extractInteractionText(data);
   if (!text) {
-    console.error("rmr-club-ia Gemini empty response:", JSON.stringify(data).slice(0, 300));
-    return { status: 502, body: { error: "El modelo no devolvió texto en la respuesta. Inténtalo de nuevo." } };
+    console.error(`rmr-club-ia Gemini empty response (${model}):`, JSON.stringify(data).slice(0, 300));
+    return {
+      ok: false,
+      retriable: true,
+      status: 502,
+      body: { error: "El modelo no devolvió texto en la respuesta. Inténtalo de nuevo." },
+    };
   }
-  return { status: 200, body: { text } };
+  return { ok: true, text };
+}
+
+async function callGemini(prompt, env) {
+  const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
+  if (!apiKey) {
+    return {
+      status: 500,
+      body: {
+        error:
+          "El análisis con IA requiere configurar GEMINI_API_KEY en las variables y secretos del Worker (Cloudflare → Worker → Settings → Variables and Secrets).",
+      },
+    };
+  }
+  const configuredModel = typeof env.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
+  const model = configuredModel || DEFAULT_GEMINI_MODEL;
+  const thinkingLevel = resolveThinkingLevel(env);
+  const fallbackRaw =
+    env && typeof env.GEMINI_FALLBACK_MODEL === "string" ? env.GEMINI_FALLBACK_MODEL.trim() : null;
+  const fallbackModel = fallbackRaw === null ? DEFAULT_GEMINI_FALLBACK_MODEL : fallbackRaw;
+
+  // 1) Modelo principal (con nivel de razonamiento bajo para que responda rápido).
+  const first = await callGeminiOnce(apiKey, model, prompt, thinkingLevel, GEMINI_TIMEOUT_MS);
+  if (first.ok) return { status: 200, body: { text: first.text } };
+
+  // 2) Si el fallo es recuperable (timeout, sobrecarga, cuota del modelo, modelo no disponible),
+  //    probamos un modelo alternativo más rápido dentro del tiempo que queda.
+  if (first.retriable && fallbackModel && fallbackModel !== model) {
+    console.warn(`rmr-club-ia reintento con ${fallbackModel} tras fallo de ${model} (${first.status})`);
+    const second = await callGeminiOnce(apiKey, fallbackModel, prompt, thinkingLevel, GEMINI_FALLBACK_TIMEOUT_MS);
+    if (second.ok) return { status: 200, body: { text: second.text } };
+    console.error(`rmr-club-ia fallback ${fallbackModel} falló:`, second.status, second.body && second.body.error);
+  }
+
+  return { status: first.status, body: first.body };
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,6 +1491,42 @@ function fmtTime(seconds) {
 
 function fmtPace(secondsPerKm) {
   return `${fmtTime(secondsPerKm)} min/km`;
+}
+
+// Patrón de unas series: "de menos a más" = la última repetición es más rápida que la primera.
+function seriesPatternOf(rows) {
+  const ordered = (rows || []).slice().sort((a, b) => splitOrder(a.split) - splitOrder(b.split));
+  if (ordered.length < 2) return null;
+  const times = ordered.map((r) => r.seconds);
+  const first = times[0];
+  const last = times[times.length - 1];
+  const diff = first - last; // positivo = la última fue más rápida (de menos a más)
+  let pasosMasRapidos = 0;
+  let pasosMasLentos = 0;
+  for (let i = 1; i < times.length; i++) {
+    if (times[i] < times[i - 1]) pasosMasRapidos++;
+    else if (times[i] > times[i - 1]) pasosMasLentos++;
+  }
+  return {
+    primeraSerie: fmtTime(first),
+    ultimaSerie: fmtTime(last),
+    variacionPrimeraAUltimaSegundos: first - last, // positivo = última más rápida (de menos a más)
+    tendencia: diff >= 2 ? "de menos a más" : diff <= -2 ? "de más a menos" : "similar",
+    pasosMasRapidos,
+    pasosMasLentos,
+  };
+}
+
+function summarizeSeriesPatterns(results) {
+  const patterns = (results || []).map((r) => r.seriesPattern).filter(Boolean);
+  if (!patterns.length) return null;
+  return {
+    corredoresConSeries: patterns.length,
+    deMenosAMas: patterns.filter((p) => p.tendencia === "de menos a más").length,
+    similar: patterns.filter((p) => p.tendencia === "similar").length,
+    deMasAMenos: patterns.filter((p) => p.tendencia === "de más a menos").length,
+    mediaVariacionPrimeraAUltimaSegundos: round1(mean(patterns.map((p) => p.variacionPrimeraAUltimaSegundos))),
+  };
 }
 
 function timeToSeconds(text) {

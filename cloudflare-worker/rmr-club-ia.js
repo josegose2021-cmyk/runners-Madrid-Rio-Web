@@ -1,7 +1,34 @@
-// Worker de análisis con IA para la web del club Runners Madrid Río (v4).
+// Worker de análisis con IA para la web del club Runners Madrid Río (v6).
 //
 // Cloudflare Worker sin dependencias: se puede pegar tal cual en el editor del
 // dashboard de Cloudflare (Workers & Pages > rmr-club-ia > Edit code).
+//
+// Novedades v6:
+//   - Pestaña «Nueva prueba» pensada para ir «de la foto del papel a la hoja»:
+//       POST /api/entrenador/leer-papel    (solo entrenador; Gemini con visión) lee
+//            una foto de la hoja manuscrita y devuelve los corredores y sus tiempos.
+//            Los nombres se emparejan en código con la plantilla del grupo (nunca
+//            se adivinan: los dudosos se quedan sin asignar para que el entrenador
+//            los elija). No escribe nada.
+//       POST /api/entrenador/guardar-prueba (solo entrenador, sin Gemini) valida otra
+//            vez contra la hoja y guarda las filas directamente en Resultados a través
+//            de un Google Apps Script (secretos SHEETS_APPEND_URL y
+//            SHEETS_APPEND_TOKEN). Sigue existiendo «Copiar filas» como alternativa.
+//     GET /api/entrenador/nueva-prueba indica si el guardado directo está configurado.
+//   - La caché de la hoja se invalida al guardar (la siguiente lectura ya trae las filas nuevas).
+//
+// Novedades v5:
+//   - Patrón de series más fino: además de primera/última serie, cada corredor trae
+//     mejorSerie, mejorTiempo, ultimaEsLaMejor, bacheFinal y progresionLimpia, para
+//     distinguir "acaba mejor que empieza" de "va de menos a más de verdad" (última
+//     serie como la mejor, sin bache final). Los resúmenes por grupo y club añaden
+//     deMenosAMasConUltimaComoMejor, ultimaEsLaMejor, conBacheFinal y progresionLimpia.
+//   - PROMPT_VERSION pasa a "club-ia-v4" para regenerar la caché con esos matices.
+//   - Pestaña «Nueva prueba» en el panel del entrenador: el Worker lee también las
+//     pestañas Pruebas y Grupos y ofrece:
+//       GET  /api/entrenador/nueva-prueba    (solo entrenador) listas oficiales + plantilla
+//       POST /api/entrenador/validar-prueba  (solo entrenador, sin Gemini) valida los
+//            tiempos y devuelve las filas TSV de 8 columnas listas para pegar en Resultados.
 //
 // Novedades v4:
 //   - Criterio del entrenador en las series: "ir de menos a más" (empezar algo más
@@ -42,6 +69,8 @@
 //   GEMINI_MODEL         (opcional)              por defecto "gemini-helium"
 //   GEMINI_THINKING_LEVEL(opcional)              "low" por defecto (minimal|low|medium|high|xhigh; "none" lo desactiva)
 //   GEMINI_FALLBACK_MODEL(opcional)              "gemini-3.5-flash-lite" por defecto (vacío lo desactiva)
+//   SHEETS_APPEND_URL    (opcional, secreto)     URL /exec del Apps Script que guarda filas en Resultados
+//   SHEETS_APPEND_TOKEN  (opcional, secreto)     clave larga compartida con ese Apps Script (mín. 16 caracteres)
 //   SHEET_ID             (opcional)              hoja del club
 //   CACHE_TTL_SECONDS    (opcional)              caché de la hoja, 60 s
 //   ALLOWED_ORIGINS      (opcional)              "*" por defecto, o lista separada por comas
@@ -51,10 +80,14 @@
 //   GET  /api/health                {ok:true}
 //   GET  /api/opciones              {season, tests:[...], groups:[...]}
 //   GET  /api/entrenador/verificar  (cabecera X-Trainer-Key) -> {ok:true}
+//   GET  /api/entrenador/nueva-prueba   (entrenador) listas oficiales (Pruebas, Grupos) y plantilla
+//   POST /api/entrenador/validar-prueba (entrenador, sin Gemini) valida tiempos -> filas TSV
+//   POST /api/entrenador/leer-papel     (entrenador, Gemini con visión) foto -> corredores y tiempos
+//   POST /api/entrenador/guardar-prueba (entrenador, sin Gemini) valida y guarda en Resultados
 //   POST /api/corredor              {runner, group}              -> análisis individual (público)
 //   POST /api/test                  {month, event, tipo}         -> "cronica" | "informe" (entrenador)
 //   POST /api/grupo                 {month, event, group}        -> informe del grupo (entrenador)
-//   Todos los POST devuelven {ok:true, text, cached, meta}.
+//   Los POST de análisis devuelven {ok:true, text, cached, meta}.
 
 const DEFAULT_SHEET_ID = "1Yz4bLaoBl0P3KL4e_9V6oLGqvi0_w_l_K3cc9zDFB4g";
 const DEFAULT_CACHE_TTL_SECONDS = 60;
@@ -67,6 +100,14 @@ const GEMINI_TIMEOUT_MS = 30000;
 const GEMINI_FALLBACK_TIMEOUT_MS = 22000;
 const FETCH_TIMEOUT_MS = 15000;
 const MAX_BODY_LENGTH = 8192;
+const MAX_VALIDATE_BODY_LENGTH = 65536;
+const MAX_VALIDATE_ROWS = 600;
+const MAX_IMAGE_BODY_LENGTH = 8000000;
+const MAX_IMAGE_BASE64_LENGTH = 7000000;
+const MIN_IMAGE_BASE64_LENGTH = 100;
+const VISION_TIMEOUT_MS = 40000;
+const VISION_FALLBACK_TIMEOUT_MS = 28000;
+const SHEET_APPEND_TIMEOUT_MS = 15000;
 const MAX_PROMPT_LENGTH = 36000;
 const AI_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 const AI_CACHE_MAX = 300;
@@ -74,7 +115,7 @@ const IP_RATE_LIMIT = 20;
 const IP_RATE_WINDOW_MS = 60 * 1000;
 const TRAINER_FAIL_LIMIT = 8;
 const TRAINER_FAIL_WINDOW_MS = 15 * 60 * 1000;
-const PROMPT_VERSION = "club-ia-v3";
+const PROMPT_VERSION = "club-ia-v4";
 const TRAINER_PATHS = new Set(["/api/test", "/api/grupo"]);
 const PUBLIC_ACCESS_CODE = "RMR27";
 
@@ -85,7 +126,7 @@ const DISTANCES = { "Test 5K": 5000, "Series 900m": 900, "Series 950m": 950, "Se
 const MONTH_ORDER = ["octubre", "noviembre", "diciembre", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre"];
 // Criterio del entrenador para las series (se incluye en los prompts de la IA).
 const SERIES_CRITERION =
-  'Criterio del entrenador sobre las series: la idea es ir de menos a más, es decir, empezar algo más contenido y hacer las últimas repeticiones más rápidas que las primeras. No propongas como objetivo "clavar" o repetir el mismo tiempo desde la primera repetición. Si propones entrenamientos de series, plantéalos con esa progresión (de menos a más).';
+  'Criterio del entrenador sobre las series: la idea es ir de menos a más, es decir, empezar algo más contenido y hacer las últimas repeticiones más rápidas que las primeras, a ser posible con la última como la más rápida de todas (sin bache final). No propongas como objetivo "clavar" o repetir el mismo tiempo desde la primera repetición. Si propones entrenamientos de series, plantéalos con esa progresión (de menos a más).';
 
 let sheetCache = { data: null, at: 0, sheetId: "" };
 const aiCache = new Map();
@@ -93,10 +134,11 @@ const ipHits = new Map();
 const trainerFails = new Map();
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = "") {
     super(message);
     this.name = "HttpError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -124,12 +166,16 @@ export default {
           return json({
             ok: true,
             service: "rmr-club-ia",
-            version: 4,
+            version: 6,
             descripcion: "Análisis con IA de Runners Madrid Río (datos de Google Sheets + Gemini)",
             endpoints: {
               health: "GET /api/health",
               opciones: "GET /api/opciones",
               entrenador: "GET /api/entrenador/verificar (cabecera X-Trainer-Key)",
+              nuevaPrueba: "GET /api/entrenador/nueva-prueba (solo entrenador; cabecera X-Trainer-Key)",
+              validarPrueba: "POST /api/entrenador/validar-prueba {season, quarter, month, group, event, rows} (solo entrenador; no usa Gemini)",
+              leerPapel: "POST /api/entrenador/leer-papel {group, event, image} (solo entrenador; Gemini lee la foto del papel)",
+              guardarPrueba: "POST /api/entrenador/guardar-prueba {season, quarter, month, group, event, rows} (solo entrenador; valida y guarda en Resultados)",
               corredor: "POST /api/corredor {runner, group} (público; para la ficha del corredor)",
               test: "POST /api/test {month, event, tipo: 'cronica' | 'informe'} (solo entrenador)",
               grupo: "POST /api/grupo {month, event, group} (solo entrenador)",
@@ -146,12 +192,94 @@ export default {
           if (failure) return trainerErrorResponse(failure, cors);
           return json({ ok: true }, 200, cors);
         }
+        if (path === "/api/entrenador/nueva-prueba") {
+          const failure = authenticateTrainer(request, env);
+          if (failure) return trainerErrorResponse(failure, cors);
+          const data = await getSheetData(env);
+          const options = buildNuevaPruebaOptions(data);
+          options.guardarEnHoja = sheetsAppendConfig(env).configured;
+          return json(options, 200, cors);
+        }
         return json({ ok: false, error: "Ruta no encontrada." }, 404, cors);
       }
 
       if (request.method !== "POST") {
         return json({ ok: false, error: "Método no permitido." }, 405, cors);
       }
+
+      if (path === "/api/entrenador/validar-prueba") {
+        // Validación de la pestaña «Nueva prueba»: solo entrenador, sin Gemini y sin
+        // gastar el límite de peticiones de IA (el entrenador puede validar muchas veces).
+        const failure = authenticateTrainer(request, env);
+        if (failure) return trainerErrorResponse(failure, cors);
+        const raw = await request.text();
+        if (raw.length > MAX_VALIDATE_BODY_LENGTH) {
+          return json({ ok: false, error: "La petición es demasiado grande." }, 413, cors);
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        const data = await getSheetData(env);
+        return json(validateNewTest(data, body), 200, cors);
+      }
+
+      if (path === "/api/entrenador/leer-papel") {
+        // Lectura de la foto del papel con Gemini (solo entrenador; sí consume el límite de IA).
+        const failure = authenticateTrainer(request, env);
+        if (failure) return trainerErrorResponse(failure, cors);
+        const raw = await request.text();
+        if (raw.length > MAX_IMAGE_BODY_LENGTH) {
+          return json({ ok: false, error: "La foto es demasiado grande. Prueba con una foto algo más pequeña." }, 413, cors);
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        const ip = getClientIp(request);
+        const decision = checkRateLimit(ip);
+        if (!decision.allowed) {
+          return json(
+            { ok: false, error: "Has hecho demasiadas lecturas de fotos en poco tiempo. Espera unos segundos e inténtalo de nuevo." },
+            429,
+            { ...cors, "retry-after": String(decision.retryAfterSeconds) },
+          );
+        }
+        const data = await getSheetData(env);
+        return json(await leerPapel(data, body, env), 200, cors);
+      }
+
+      if (path === "/api/entrenador/guardar-prueba") {
+        // Guardado directo en Resultados (solo entrenador, sin Gemini): valida otra vez
+        // contra la hoja y envía las filas al Apps Script configurado en los secretos.
+        const failure = authenticateTrainer(request, env);
+        if (failure) return trainerErrorResponse(failure, cors);
+        const raw = await request.text();
+        if (raw.length > MAX_VALIDATE_BODY_LENGTH) {
+          return json({ ok: false, error: "La petición es demasiado grande." }, 413, cors);
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return json({ ok: false, error: "Cuerpo JSON inválido." }, 400, cors);
+        }
+        return json(await guardarPrueba(env, body), 200, cors);
+      }
+
       if (path !== "/api/corredor" && path !== "/api/test" && path !== "/api/grupo") {
         return json({ ok: false, error: "Ruta no encontrada." }, 404, cors);
       }
@@ -212,7 +340,7 @@ export default {
       return json({ ok: true, cached: false, text: generated.body.text, meta: facts.meta }, 200, cors);
     } catch (err) {
       if (err instanceof HttpError) {
-        return json({ ok: false, error: err.message }, err.status, cors);
+        return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status, cors);
       }
       console.error("rmr-club-ia error:", err && err.message ? err.message : err);
       const message = err && err.message ? err.message : "No se pudo completar el análisis.";
@@ -298,18 +426,21 @@ function pruneMap(map, maxSize, keep) {
 // Lectura de la hoja (misma lógica que club-sheet-worker.js)
 // ---------------------------------------------------------------------------
 
-async function getSheetData(env) {
+async function getSheetData(env, opts = {}) {
   const sheetId = String(env.SHEET_ID || DEFAULT_SHEET_ID).trim();
   const ttlSeconds = Number(env.CACHE_TTL_SECONDS ?? DEFAULT_CACHE_TTL_SECONDS);
   const ttlMs = (Number.isFinite(ttlSeconds) && ttlSeconds >= 0 ? ttlSeconds : DEFAULT_CACHE_TTL_SECONDS) * 1000;
   const now = Date.now();
-  if (sheetCache.data && sheetCache.sheetId === sheetId && now - sheetCache.at < ttlMs) return sheetCache.data;
+  const fresh = opts && opts.fresh === true;
+  if (!fresh && sheetCache.data && sheetCache.sheetId === sheetId && now - sheetCache.at < ttlMs) return sheetCache.data;
 
-  const [resultRows, runnerRows] = await Promise.all([
+  const [resultRows, runnerRows, pruebasRows, gruposRows] = await Promise.all([
     fetchTab(sheetId, "Resultados"),
     fetchTab(sheetId, "Corredores").catch(() => []),
+    fetchTab(sheetId, "Pruebas").catch(() => []),
+    fetchTab(sheetId, "Grupos").catch(() => []),
   ]);
-  const data = buildSheetData(resultRows, runnerRows, sheetId);
+  const data = buildSheetData(resultRows, runnerRows, sheetId, pruebasRows, gruposRows);
   sheetCache = { data, at: now, sheetId };
   return data;
 }
@@ -333,7 +464,7 @@ async function fetchTab(sheetId, name) {
   return parseCSV(text);
 }
 
-function buildSheetData(resultRows, runnerRows, sheetId) {
+function buildSheetData(resultRows, runnerRows, sheetId, pruebasRows = [], gruposRows = []) {
   if (!resultRows.length) throw new Error("La pestaña «Resultados» está vacía o no se puede leer.");
   const header = (resultRows[0] || []).map((x) => String(x || "").trim());
   if (header[0] !== "Temporada" || header[4] !== "Nombre" || header[5] !== "Prueba") {
@@ -343,6 +474,9 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
   const allowed = new Set(EVENT_NAMES);
   const records = [];
   const seen = new Set();
+  // Índice de filas ya existentes (incluida la clave de cada fila) para que la pestaña
+  // «Nueva prueba» avise de duplicados antes de pegar nada en la hoja.
+  const existingResults = new Map();
   for (let i = 1; i < resultRows.length; i++) {
     const r = resultRows[i];
     if (!r || r.every((x) => !clean(x))) continue;
@@ -356,6 +490,10 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
     const timeRaw = clean(r[7]);
     if (!season || !quarterRaw || !month || !group || !runner || !eventRaw || !split || !timeRaw) continue;
     if (/^media(?:\s+.*)?$/i.test(split)) continue;
+    if (normalizeQuarter(quarterRaw)) {
+      const key = resultKeyOf(season, quarterRaw, month, group, runner, eventRaw, split);
+      if (!existingResults.has(key)) existingResults.set(key, timeRaw);
+    }
     const quarter = normalizeQuarter(quarterRaw);
     if (!quarter) continue;
     const event = normalizeEvent(eventRaw);
@@ -368,7 +506,7 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
     records.push({ id, season, quarter, month, order: 0, runner, group, event, split, seconds });
   }
 
-  const { hiddenRunners, roster } = parseRunners(runnerRows);
+  const { hiddenRunners, roster, fullRoster } = parseRunners(runnerRows);
   const hiddenKeys = new Set(hiddenRunners.map((h) => h.runnerKey));
   const visible = records.filter((r) => !hiddenKeys.has(runnerKeyOf(r.runner, r.group)));
   const seasons = [...new Set(visible.map((r) => r.season))].sort();
@@ -381,18 +519,23 @@ function buildSheetData(resultRows, runnerRows, sheetId) {
     hiddenKeys,
     roster,
     hiddenRunners,
+    fullRoster,
+    existingResults,
+    pruebas: parsePruebasTab(pruebasRows),
+    grupos: parseGruposTab(gruposRows),
   };
 }
 
 function parseRunners(rows) {
   const hiddenRunners = [];
   const roster = [];
-  if (!rows.length) return { hiddenRunners, roster };
+  const fullRoster = [];
+  if (!rows.length) return { hiddenRunners, roster, fullRoster };
   const header = (rows[0] || []).map((x) => clean(x));
   const idxName = header.indexOf("Nombre");
   const idxGroups = header.indexOf("Grupo(s)");
   const idxHidden = header.indexOf("Oculto");
-  if (idxName === -1 || idxGroups === -1 || idxHidden === -1) return { hiddenRunners, roster };
+  if (idxName === -1 || idxGroups === -1 || idxHidden === -1) return { hiddenRunners, roster, fullRoster };
   const seenHidden = new Set();
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
@@ -401,6 +544,7 @@ function parseRunners(rows) {
     if (!runner) continue;
     const groups = clean(r[idxGroups]).split(",").map((g) => g.trim()).filter(Boolean);
     const oculto = stripAccents(clean(r[idxHidden])).toLowerCase() === "si";
+    fullRoster.push({ nombre: runner, grupos: groups, gruposTitulo: groups.map((g) => groupTitle(g)), oculto });
     if (oculto) {
       for (const group of groups) {
         const runnerKey = runnerKeyOf(runner, group);
@@ -412,7 +556,98 @@ function parseRunners(rows) {
       roster.push({ nombre: runner, grupos: groups.map((g) => groupTitle(g)) });
     }
   }
-  return { hiddenRunners, roster };
+  return { hiddenRunners, roster, fullRoster };
+}
+
+function parsePruebasTab(rows) {
+  const events = [];
+  if (rows && rows.length) {
+    const header = (rows[0] || []).map((x) => clean(x));
+    const iName = header.indexOf("Nombre");
+    const iDist = header.indexOf("Distancia (m)");
+    const iOrder = header.indexOf("Orden");
+    const iActive = header.indexOf("Activa");
+    if (iName !== -1) {
+      const seen = new Set();
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        if (!r) continue;
+        const nombre = clean(r[iName]);
+        if (!nombre || seen.has(nombre)) continue;
+        seen.add(nombre);
+        const distancia = (iDist !== -1 ? Number(clean(r[iDist])) : 0) || DISTANCES[nombre] || 0;
+        const ordenRaw = iOrder !== -1 ? Number(clean(r[iOrder])) : 0;
+        const activa = iActive === -1 ? true : !/^no$/i.test(stripAccents(clean(r[iActive])));
+        events.push({
+          nombre,
+          distancia,
+          orden: Number.isFinite(ordenRaw) && ordenRaw > 0 ? ordenRaw : events.length + 1,
+          activa,
+          tipo: nombre === "Test 5K" ? "5k" : /^series/i.test(nombre) ? "series" : "otra",
+          soportada: EVENT_NAMES.includes(nombre),
+        });
+      }
+    }
+  }
+  if (events.length) {
+    events.sort((a, b) => a.orden - b.orden || a.nombre.localeCompare(b.nombre));
+    return events;
+  }
+  // Si la pestaña Pruebas no existe o está vacía, usar las pruebas que entiende el Worker.
+  return EVENT_NAMES.map((nombre, i) => ({
+    nombre,
+    distancia: DISTANCES[nombre] || 0,
+    orden: i + 1,
+    activa: true,
+    tipo: nombre === "Test 5K" ? "5k" : "series",
+    soportada: true,
+  }));
+}
+
+function parseGruposTab(rows) {
+  const groups = [];
+  if (rows && rows.length) {
+    const header = (rows[0] || []).map((x) => clean(x));
+    const iName = header.indexOf("Nombre");
+    const iOrder = header.indexOf("Orden");
+    const iActive = header.indexOf("Activo");
+    if (iName !== -1) {
+      const seen = new Set();
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        if (!r) continue;
+        const nombre = clean(r[iName]);
+        if (!nombre || seen.has(nombre)) continue;
+        seen.add(nombre);
+        const ordenRaw = iOrder !== -1 ? Number(clean(r[iOrder])) : 0;
+        const activo = iActive === -1 ? true : !/^no$/i.test(stripAccents(clean(r[iActive])));
+        groups.push({
+          nombre,
+          titulo: groupTitle(nombre),
+          activo,
+          orden: Number.isFinite(ordenRaw) && ordenRaw > 0 ? ordenRaw : groups.length + 1,
+        });
+      }
+    }
+  }
+  groups.sort((a, b) => a.orden - b.orden || naturalGroupCompare(a.titulo, b.titulo));
+  return groups;
+}
+
+// Clave canónica de una fila de Resultados (sin el tiempo) para detectar duplicados.
+function canonicalSplit(raw) {
+  const t = clean(raw);
+  const m = t.match(/^serie\s*(\d+)$/i);
+  if (m) return `Serie ${Number(m[1])}`;
+  if (/^2[.,]5\s*k$/i.test(t)) return "2.5K";
+  if (/^5\s*k$/i.test(t)) return "5K";
+  return t;
+}
+
+function resultKeyOf(season, quarterRaw, month, group, runner, eventRaw, split) {
+  const quarter = normalizeQuarter(quarterRaw) || clean(quarterRaw);
+  const monthKey = stripAccents(clean(month)).toLowerCase();
+  return [clean(season), quarter, monthKey, groupTitle(group), clean(runner), normalizeEvent(clean(eventRaw)), canonicalSplit(split)].join("|");
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +674,730 @@ function buildOptions(data) {
   const groups = [...groupSet].sort(naturalGroupCompare);
 
   return { ok: true, season: data.season, tests, groups };
+}
+
+// ---------------------------------------------------------------------------
+// Pestaña «Nueva prueba» del panel del entrenador:
+// listas oficiales (Pruebas, Grupos, Corredores) y validación de tiempos.
+// Nada de esto llama a Gemini; el entrenador copia las filas y las pega en Resultados.
+// ---------------------------------------------------------------------------
+
+const SERIES_MAX = 6;
+const SERIES_TIME_RANGE = { min: 90, max: 1200, label: "1:30 y 20:00" };
+const HALF_5K_TIME_RANGE = { min: 360, max: 2700, label: "6:00 y 45:00" };
+const FULL_5K_TIME_RANGE = { min: 720, max: 5400, label: "12:00 y 90:00" };
+
+function capitalizeMonth(month) {
+  const text = clean(month);
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+
+function officialGroups(data) {
+  let groups = (data.grupos || []).slice();
+  if (!groups.length) {
+    const map = new Map();
+    for (const r of data.fullRoster || []) {
+      for (const g of r.grupos || []) {
+        if (!map.has(g)) map.set(g, { nombre: g, titulo: groupTitle(g), activo: true, orden: map.size + 1 });
+      }
+    }
+    groups = [...map.values()];
+  }
+  return groups;
+}
+
+function buildNuevaPruebaOptions(data) {
+  const seasonsSet = new Set(data.seasons || []);
+  if (data.season) seasonsSet.add(data.season);
+  const seasons = [...seasonsSet].sort();
+  const groups = officialGroups(data);
+  return {
+    ok: true,
+    season: data.season || seasons[seasons.length - 1] || "",
+    seasons,
+    quarters: ["1", "2", "3"],
+    months: MONTH_ORDER.map(capitalizeMonth),
+    events: (data.pruebas || []).map((p) => ({
+      nombre: p.nombre,
+      distancia: p.distancia,
+      orden: p.orden,
+      activa: p.activa !== false,
+      tipo: p.tipo,
+      soportada: p.soportada === true && EVENT_NAMES.includes(p.nombre),
+    })),
+    groups: groups.map((g) => ({
+      nombre: g.nombre,
+      titulo: g.titulo || groupTitle(g.nombre),
+      activo: g.activo !== false,
+      orden: g.orden,
+    })),
+    roster: (data.fullRoster || []).map((r) => ({
+      nombre: r.nombre,
+      grupos: r.grupos || [],
+      gruposTitulo: r.gruposTitulo || (r.grupos || []).map((g) => groupTitle(g)),
+      oculto: r.oculto === true,
+    })),
+    supportedEvents: EVENT_NAMES.slice(),
+    maxSeries: SERIES_MAX,
+    sheet: "Resultados",
+    columnas: ["Temporada", "Trimestre", "Mes", "Grupo", "Nombre", "Prueba", "Parcial / Serie", "Tiempo"],
+  };
+}
+
+// Acepta 4:26, 04:26, 4.26, 4,26, 4'26 o 4m26 y devuelve segundos. No admite "426" (ambiguo).
+function parseFlexibleTime(raw) {
+  let t = clean(raw).replace(/\s+/g, "");
+  t = t.replace(/[’'´`]/g, ":").replace(/[.,]/g, ":");
+  t = t.replace(/^(\d{1,3})m(\d{1,2})s?$/i, "$1:$2");
+  const m = t.match(/^(\d{1,3}):(\d{1,2})$/);
+  if (!m) return { seconds: 0, problem: "formato" };
+  const minutes = Number(m[1]);
+  const seconds = Number(m[2]);
+  if (seconds > 59) return { seconds: 0, problem: "segundos" };
+  const total = minutes * 60 + seconds;
+  if (total <= 0) return { seconds: 0, problem: "formato" };
+  return { seconds: total, problem: "" };
+}
+
+// Formato de la hoja: minutos sin cero inicial y segundos con dos cifras (4:26, 12:05).
+function fmtSheetTime(seconds) {
+  const total = Math.max(1, Math.round(seconds));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function validateNewTest(data, body) {
+  const season = clean(body.season);
+  const quarterInput = clean(body.quarter);
+  const monthInput = clean(body.month);
+  const groupInput = clean(body.group);
+  const eventInput = clean(body.event);
+  if (!Array.isArray(body.rows)) throw new HttpError(400, "Indica las filas de tiempos (rows).");
+  if (!season || !quarterInput || !monthInput || !groupInput || !eventInput) {
+    throw new HttpError(400, "Indica temporada, trimestre, mes, grupo y prueba.");
+  }
+  if (season.length > 20 || quarterInput.length > 20 || monthInput.length > 30 || groupInput.length > 100 || eventInput.length > 60) {
+    throw new HttpError(400, "Algún dato de la prueba es demasiado largo.");
+  }
+  const rows = body.rows;
+  if (rows.length > MAX_VALIDATE_ROWS) throw new HttpError(400, "Demasiadas filas para validar.");
+
+  const errors = [];
+  const warnings = [];
+  const addError = (mensaje, runner = "", split = "") => errors.push({ mensaje, runner, split });
+  const addWarning = (mensaje, runner = "", split = "") => warnings.push({ mensaje, runner, split });
+
+  // Temporada
+  if (!/^\d{4}\/\d{4}$/.test(season)) addError("La temporada debe tener el formato 2026/2027.");
+  else if (data.season && season !== data.season) {
+    addWarning(`La temporada ${season} no es la que hay ahora en la hoja (${data.season}). Revisa que sea correcta.`);
+  }
+
+  // Trimestre (la hoja usa 1, 2 o 3)
+  const quarterNorm = normalizeQuarter(quarterInput);
+  if (!quarterNorm) addError("Trimestre no válido: elige 1, 2 o 3.");
+  const quarterOut = quarterNorm ? quarterNorm.replace(/^Trimestre\s+/i, "") : quarterInput;
+
+  // Mes (orden escolar)
+  const monthKey = stripAccents(monthInput).toLowerCase();
+  const monthName = MONTH_ORDER.find((m) => m === monthKey);
+  if (!monthName) addError(`Mes no válido: «${monthInput}».`);
+  const monthOut = capitalizeMonth(monthName || monthInput);
+
+  // Grupo oficial (pestaña Grupos)
+  const groups = officialGroups(data);
+  const groupEntry =
+    groups.find((g) => clean(g.nombre).toLowerCase() === groupInput.toLowerCase()) ||
+    groups.find((g) => clean(g.titulo || groupTitle(g.nombre)).toLowerCase() === groupInput.toLowerCase());
+  const groupOut = groupEntry ? groupEntry.nombre : groupInput;
+  if (!groupEntry) addError(`El grupo «${groupInput}» no está en la pestaña Grupos.`);
+  const rosterAll = data.fullRoster || [];
+  const groupRunners = rosterAll
+    .filter((r) => (r.grupos || []).some((g) => clean(g).toLowerCase() === clean(groupOut).toLowerCase()))
+    .map((r) => r.nombre);
+  if (groupEntry && !groupRunners.length) {
+    addWarning(`No hay corredores en la plantilla (pestaña Corredores) para ${groupOut}.`);
+  }
+
+  // Prueba oficial (pestaña Pruebas) y soporte real en web + análisis
+  const events = data.pruebas && data.pruebas.length ? data.pruebas : parsePruebasTab([]);
+  const eventEntry =
+    events.find((p) => p.nombre.toLowerCase() === eventInput.toLowerCase()) ||
+    events.find((p) => normalizeEvent(p.nombre).toLowerCase() === normalizeEvent(eventInput).toLowerCase());
+  const eventOut = eventEntry ? eventEntry.nombre : normalizeEvent(eventInput);
+  const is5k = eventOut === "Test 5K";
+  if (!eventEntry) addError(`La prueba «${eventInput}» no está en la pestaña Pruebas.`);
+  else if (!eventEntry.soportada || !EVENT_NAMES.includes(eventOut)) {
+    addError(`La prueba «${eventOut}» todavía no está soportada por la web ni por el análisis (solo ${EVENT_NAMES.join(", ")}). No copies filas hasta actualizar la web.`);
+  }
+
+  // Coherencia mes ↔ trimestre con lo que ya hay en la hoja
+  if (quarterNorm && monthName && data.existingResults) {
+    const otherQuarters = new Set();
+    for (const key of data.existingResults.keys()) {
+      const [s, q, mo] = key.split("|");
+      if (s === season && mo === monthKey && q && q !== quarterNorm) otherQuarters.add(q);
+    }
+    if (otherQuarters.size) {
+      addError(`En ${monthOut} la hoja ya tiene datos en ${[...otherQuarters].join(", ")}, no en ${quarterNorm}. Revisa el mes o el trimestre.`);
+    }
+  }
+
+  const rosterByName = new Map();
+  rosterAll.forEach((r, idx) => {
+    const k = clean(r.nombre).toLowerCase();
+    if (!rosterByName.has(k)) rosterByName.set(k, { runner: r.nombre, order: idx, grupos: r.grupos || [] });
+  });
+  const groupOrder = new Map(groupRunners.map((n, i) => [n.toLowerCase(), i]));
+  const seenSubmit = new Set();
+  const valid = [];
+  const declaredByRunner = new Map();
+  const groupKey = clean(groupOut).toLowerCase();
+
+  rows.forEach((row, index) => {
+    const rawRunner = clean(row && row.runner);
+    const rawSplit = clean(row && row.split);
+    const rawTime = clean(row && row.time);
+    if (!rawRunner && !rawSplit && !rawTime) return;
+    const line = index + 1;
+    if (!rawRunner) {
+      addError(`Fila ${line}: falta el corredor.`);
+      return;
+    }
+    if (!rawSplit) {
+      addError(`Fila ${line} (${rawRunner}): falta la serie o parcial.`, rawRunner);
+      return;
+    }
+    if (!rawTime) {
+      addError(`Fila ${line} (${rawRunner} · ${rawSplit}): falta el tiempo.`, rawRunner, rawSplit);
+      return;
+    }
+    if (rawRunner.length > 80 || rawSplit.length > 40 || rawTime.length > 20) {
+      addError(`Fila ${line}: algún valor es demasiado largo.`);
+      return;
+    }
+    const rInfo = rosterByName.get(rawRunner.toLowerCase());
+    const runnerOut = rInfo ? rInfo.runner : rawRunner;
+    if (!rInfo) {
+      addError(`«${rawRunner}» no está en la pestaña Corredores (revisa el nombre o los apodos).`, rawRunner, rawSplit);
+      return;
+    }
+    if (groupEntry && !rInfo.grupos.some((g) => clean(g).toLowerCase() === groupKey)) {
+      addError(`«${rawRunner}» no está en ${groupOut} según la pestaña Corredores.`, rawRunner, rawSplit);
+      return;
+    }
+    const splitCanon = canonicalSplit(rawSplit);
+    const seriesNumber = /^Serie ([1-9]\d*)$/.test(splitCanon) ? Number(splitCanon.slice(6)) : 0;
+    const splitOk = is5k ? splitCanon === "2.5K" || splitCanon === "5K" : seriesNumber >= 1 && seriesNumber <= SERIES_MAX;
+    if (!splitOk) {
+      addError(
+        is5k
+          ? `Parcial «${rawSplit}» no válido para Test 5K (usa 2.5K o 5K).`
+          : `Serie «${rawSplit}» no válida (usa Serie 1 … Serie ${SERIES_MAX}).`,
+        runnerOut,
+        rawSplit,
+      );
+      return;
+    }
+
+    // La serie/parcial existe aunque el tiempo falle: sirve para comprobar huecos.
+    const rKey = runnerOut.toLowerCase();
+    if (!declaredByRunner.has(rKey)) declaredByRunner.set(rKey, { runner: runnerOut, splits: new Map() });
+    declaredByRunner.get(rKey).splits.set(splitCanon, rawTime);
+
+    const submitKey = `${rKey}|${splitCanon}`;
+    if (seenSubmit.has(submitKey)) {
+      addError(`Fila repetida en el formulario: ${runnerOut} · ${splitCanon}.`, runnerOut, splitCanon);
+      return;
+    }
+    seenSubmit.add(submitKey);
+
+    const parsed = parseFlexibleTime(rawTime);
+    if (parsed.problem === "formato") {
+      addError(`${runnerOut} · ${splitCanon}: tiempo «${rawTime}» no válido (usa m:ss, por ejemplo 4:26).`, runnerOut, splitCanon);
+      return;
+    }
+    if (parsed.problem === "segundos") {
+      addError(`${runnerOut} · ${splitCanon}: los segundos de «${rawTime}» deben estar entre 00 y 59.`, runnerOut, splitCanon);
+      return;
+    }
+    const range = is5k ? (splitCanon === "2.5K" ? HALF_5K_TIME_RANGE : FULL_5K_TIME_RANGE) : SERIES_TIME_RANGE;
+    if (parsed.seconds < range.min || parsed.seconds > range.max) {
+      addError(
+        `${runnerOut} · ${splitCanon}: ${fmtSheetTime(parsed.seconds)} está fuera de un rango plausible (entre ${range.label}).`,
+        runnerOut,
+        splitCanon,
+      );
+      return;
+    }
+
+    const existingKey = resultKeyOf(season, quarterOut, monthOut, groupOut, runnerOut, eventOut, splitCanon);
+    if (data.existingResults && data.existingResults.has(existingKey)) {
+      addError(
+        `Ya existe en Resultados: ${runnerOut} · ${splitCanon} (${data.existingResults.get(existingKey)}). No se puede duplicar.`,
+        runnerOut,
+        splitCanon,
+      );
+      return;
+    }
+
+    // Si hay un error global (grupo/prueba/trimestre/mes/temporada), no se generan filas.
+    if (!groupEntry || !eventEntry || !quarterNorm || !monthName || !/^\d{4}\/\d{4}$/.test(season)) return;
+    valid.push({
+      runner: runnerOut,
+      order: groupOrder.has(rKey) ? groupOrder.get(rKey) : 10000 + rInfo.order,
+      split: splitCanon,
+      splitIdx: is5k ? (splitCanon === "2.5K" ? 0 : 1) : seriesNumber - 1,
+      seconds: parsed.seconds,
+      time: fmtSheetTime(parsed.seconds),
+    });
+  });
+
+  // Huecos, mínimo de series y 5K obligatorio en Test 5K.
+  for (const info of declaredByRunner.values()) {
+    if (is5k) {
+      if (!info.splits.has("5K")) {
+        addError(`${info.runner}: falta el parcial de 5K (un Test 5K necesita el 5K; el 2.5K solo es opcional si no se tomó).`, info.runner);
+      }
+      continue;
+    }
+    const numbers = [...info.splits.keys()].map((s) => Number(s.slice(6))).sort((a, b) => a - b);
+    const missing = [];
+    for (let n = 1; n <= numbers[numbers.length - 1]; n++) {
+      if (!numbers.includes(n)) missing.push(n);
+    }
+    if (missing.length) {
+      addError(
+        `${info.runner}: faltan series por rellenar (${missing.map((n) => `Serie ${n}`).join(", ")}). No puede haber huecos.`,
+        info.runner,
+      );
+    } else if (numbers.length < 2) {
+      addError(`${info.runner}: solo hay una serie; un test de series necesita al menos 2 series.`, info.runner);
+    }
+  }
+
+  if (!rows.length) addWarning("No hay tiempos para validar.");
+
+  valid.sort((a, b) => a.order - b.order || a.splitIdx - b.splitIdx);
+  const filas = valid.map((v) => [season, quarterOut, monthOut, groupOut, v.runner, eventOut, v.split, v.time]);
+  const valida = errors.length === 0 && filas.length > 0;
+  const tsv = valida ? filas.map((f) => f.join("\t")).join("\n") : "";
+
+  const validByRunner = new Map();
+  for (const v of valid) {
+    if (!validByRunner.has(v.runner)) validByRunner.set(v.runner, []);
+    validByRunner.get(v.runner).push({ split: v.split, seconds: v.seconds, time: v.time });
+  }
+  const porCorredor = [...validByRunner.entries()].map(([nombre, list]) => {
+    const sorted = list.slice().sort((a, b) => splitOrder(a.split) - splitOrder(b.split));
+    return {
+      nombre,
+      series: sorted.map((s) => ({ serie: s.split, tiempo: s.time })),
+      patron: is5k ? null : seriesPatternOf(sorted),
+    };
+  });
+  const patrones = is5k ? null : summarizeSeriesPatterns(porCorredor.map((p) => ({ seriesPattern: p.patron })));
+  const present = new Set(valid.map((v) => v.runner.toLowerCase()));
+  const sinTiempos = groupRunners.filter((n) => !present.has(n.toLowerCase()) && !declaredByRunner.has(n.toLowerCase()));
+
+  return {
+    ok: true,
+    valida,
+    errores: errors,
+    avisos: warnings,
+    filas,
+    tsv,
+    destino: {
+      temporada: season,
+      trimestre: quarterOut,
+      mes: monthOut,
+      grupo: groupOut,
+      prueba: eventOut,
+      tipo: is5k ? "5k" : "series",
+    },
+    resumen: {
+      corredores: validByRunner.size,
+      filas: filas.length,
+      esTest5K: is5k,
+      patronesDeSeries: patrones,
+    },
+    porCorredor,
+    sinTiempos,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pestaña «Nueva prueba»: leer la foto del papel (Gemini con visión) y guardar
+// las filas en Resultados a través del Apps Script del club (opcional).
+// ---------------------------------------------------------------------------
+
+// Únicos alias de nombre que se aceptan al emparejar lo escrito en el papel.
+// El resto (Maite≠Mayte, Javi≠Javier, Dani≠David, las dos Marías...) se empareja
+// solo con el nombre oficial exacto (sin distinguir mayúsculas ni tildes); si no
+// coincide, la fila se queda sin asignar para que el entrenador elija a mano.
+const PAPER_NAME_ALIASES = { marga: ["Margarita"] };
+
+function personKey(name) {
+  return stripAccents(clean(name)).toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function editDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+function groupRosterOf(data, groupOut) {
+  const gKey = clean(groupOut).toLowerCase();
+  return (data.fullRoster || [])
+    .filter((r) => (r.grupos || []).some((g) => clean(g).toLowerCase() === gKey))
+    .map((r) => ({ nombre: r.nombre, oculto: r.oculto === true }));
+}
+
+function matchPaperRunner(nombrePapel, groupRoster, fullRoster) {
+  const key = personKey(nombrePapel);
+  if (!key) return { nombre: "", sugerencias: [], fuera: [] };
+  const inGroup = (name) => groupRoster.some((r) => personKey(r.nombre) === personKey(name));
+  const pick = (name) => {
+    const hit = groupRoster.find((r) => personKey(r.nombre) === personKey(name));
+    return hit ? hit.nombre : "";
+  };
+  // 1) Nombre oficial exacto (sin mayúsculas ni tildes) dentro del grupo elegido.
+  const exact = groupRoster.find((r) => personKey(r.nombre) === key);
+  if (exact) return { nombre: exact.nombre, sugerencias: [], fuera: [] };
+  // 2) Alias permitidos (Marga = Margarita), solo si esa persona está en el grupo.
+  for (const target of PAPER_NAME_ALIASES[key] || []) {
+    if (inGroup(target)) return { nombre: pick(target), sugerencias: [], fuera: [] };
+  }
+  // 3) Sugerencias para el desplegable (nunca se asignan solas).
+  const scored = [];
+  groupRoster.forEach((r, order) => {
+    const official = personKey(r.nombre);
+    if (!official) return;
+    const dist = editDistance(key, official);
+    const threshold = key.length <= 4 ? 1 : 2;
+    const prefix = key.length >= 4 && (official.startsWith(key) || key.startsWith(official) || official.split(" ")[0] === key);
+    if (dist <= threshold || prefix) scored.push({ nombre: r.nombre, dist, order });
+  });
+  scored.sort((a, b) => a.dist - b.dist || a.order - b.order);
+  const sugerencias = [];
+  for (const s of scored) {
+    if (sugerencias.length >= 5) break;
+    if (!sugerencias.includes(s.nombre)) sugerencias.push(s.nombre);
+  }
+  // 4) ¿Existe ese nombre exacto en otro grupo? Se avisa, no se asigna.
+  const fuera = (fullRoster || [])
+    .filter((r) => personKey(r.nombre) === key)
+    .map((r) => ({ nombre: r.nombre, grupos: (r.gruposTitulo || (r.grupos || []).map((g) => groupTitle(g))).slice(0, 3) }));
+  return { nombre: "", sugerencias, fuera };
+}
+
+function parseImageDataUrl(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  const m = raw.match(/^data:(image\/(?:jpeg|jpg|png|webp|heic|heif));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!m) throw new HttpError(400, "La foto no es una imagen válida (usa JPG, PNG o WebP).");
+  const mime = m[1].toLowerCase() === "image/jpg" ? "image/jpeg" : m[1].toLowerCase();
+  const data = m[2].replace(/\s+/g, "");
+  if (data.length < MIN_IMAGE_BASE64_LENGTH) throw new HttpError(400, "La foto está vacía o es demasiado pequeña.");
+  if (data.length > MAX_IMAGE_BASE64_LENGTH) throw new HttpError(413, "La foto es demasiado grande. Prueba con una foto algo más pequeña.");
+  return { mimeType: mime, data };
+}
+
+function buildPaperPrompt(eventOut, is5k) {
+  const lines = [];
+  lines.push("Transcribe esta foto de una hoja manuscrita con los tiempos de una prueba de running del club Runners Madrid Río.");
+  lines.push("");
+  lines.push(`Prueba elegida: ${eventOut}.`);
+  if (is5k) {
+    lines.push('Formato Test 5K: cada corredor puede tener dos parciales en este orden: 2.5K y 5K. En "series" devuelve siempre dos elementos: el primero es el parcial de 2.5K (vacío "" si no está escrito) y el segundo es el 5K. Si solo hay un tiempo escrito por corredor, ponlo en el segundo elemento (5K) y deja el primero vacío.');
+  } else {
+    lines.push(`Formato series: cada corredor tiene hasta ${SERIES_MAX} tiempos en orden (Serie 1, Serie 2, ...). En "series" devuelve los tiempos en el orden en que aparecen, de la primera serie a la última escrita. No rellenes series que no estén escritas: si un corredor tiene menos, devuelve solo las que haya; si hay un hueco en medio, usa "".`);
+  }
+  lines.push("");
+  lines.push("Reglas importantes:");
+  lines.push("- Transcribe los tiempos tal como estén escritos (por ejemplo 3:52, 4.30, 4,25). No los conviertas, no los redondees y no los inventes.");
+  lines.push("- Transcribe los nombres tal como estén escritos, sin corregirlos, completarlos ni cambiarlos por otros parecidos.");
+  lines.push("- No inventes corredores ni tiempos que no se vean. Si algo no se lee bien, déjalo vacío, marca \"duda\": true en ese corredor y explica brevemente en \"nota\".");
+  lines.push('- "titulo": el texto de cabecera de la hoja si lo hay (fecha, grupo, prueba...). "prueba": si en la hoja se lee el nombre de la prueba, cópialo; si no, déjalo vacío.');
+  lines.push('- "avisos": problemas generales de la foto (borrosa, cortada, tachones...).');
+  lines.push("- Devuelve solo el JSON pedido, sin texto adicional.");
+  return lines.join("\n");
+}
+
+function buildPaperResponseFormat(is5k) {
+  const seriesDesc = is5k
+    ? "Dos elementos: [2.5K, 5K]. Si solo hay un tiempo, el 5K va en el segundo elemento y el primero vacío."
+    : `Tiempos en orden (Serie 1, Serie 2, ...), hasta ${SERIES_MAX}; cadena vacía si hay un hueco.`;
+  return {
+    type: "text",
+    mime_type: "application/json",
+    schema: {
+      type: "object",
+      properties: {
+        titulo: { type: "string" },
+        prueba: { type: "string" },
+        corredores: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              nombre: { type: "string" },
+              series: { type: "array", items: { type: "string" }, description: seriesDesc },
+              duda: { type: "boolean" },
+              nota: { type: "string" },
+            },
+            required: ["nombre", "series"],
+          },
+        },
+        avisos: { type: "array", items: { type: "string" } },
+      },
+      required: ["corredores"],
+    },
+  };
+}
+
+function parseVisionJson(text) {
+  let t = String(text || "").trim();
+  if (!t) return null;
+  t = t.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  try {
+    return JSON.parse(t);
+  } catch {
+    /* probamos a recortar hasta el primer objeto */
+  }
+  const first = t.indexOf("{");
+  const last = t.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try {
+      return JSON.parse(t.slice(first, last + 1));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizePaperExtraction(parsed, ctx) {
+  const avisos = [];
+  const seenAvisos = new Set();
+  const addAviso = (message) => {
+    const t = clean(message);
+    if (!t || seenAvisos.has(t)) return;
+    seenAvisos.add(t);
+    avisos.push(t.slice(0, 260));
+  };
+  if (Array.isArray(parsed.avisos)) {
+    for (const a of parsed.avisos.slice(0, 8)) addAviso(a);
+  }
+  const titulo = clean(parsed.titulo).slice(0, 160);
+  const pruebaLeida = clean(parsed.prueba).slice(0, 80);
+  if (pruebaLeida) {
+    const detected =
+      EVENT_NAMES.find((n) => personKey(n) === personKey(pruebaLeida)) || normalizeEvent(pruebaLeida);
+    if (detected && detected !== ctx.eventOut) {
+      addAviso(`En el papel parece poner «${pruebaLeida}» y has elegido «${ctx.eventOut}». Comprueba que la prueba es la correcta.`);
+    }
+  }
+  const rawRows = parsed.corredores;
+  if (rawRows.length > 80) addAviso(`La IA leyó ${rawRows.length} corredores; solo se muestran los primeros 80.`);
+  const seenOfficial = new Set();
+  const out = [];
+  for (const raw of rawRows.slice(0, 80)) {
+    const row = raw && typeof raw === "object" ? raw : {};
+    const nombrePapel = clean(row.nombre).replace(/\s+/g, " ").slice(0, 60);
+    if (!nombrePapel) continue;
+    let series = Array.isArray(row.series) ? row.series : [];
+    series = series.map((x) => (typeof x === "number" ? String(x) : clean(x)).slice(0, 12));
+    if (series.length === 1 && /[,;/|]/.test(series[0])) series = series[0].split(/[,;/|]/).map((x) => clean(x).slice(0, 12));
+    if (ctx.is5k) {
+      if (series.length === 0) series = ["", ""];
+      else if (series.length === 1) series = ["", series[0]];
+      else series = [series[0] || "", series[1] || ""];
+    } else {
+      series = series.slice(0, SERIES_MAX);
+      while (series.length && !clean(series[series.length - 1])) series.pop();
+    }
+    if (!series.some((x) => clean(x))) {
+      addAviso(`No se han leído tiempos de «${nombrePapel}»; si los hay, añádelo a mano.`);
+      continue;
+    }
+    const match = matchPaperRunner(nombrePapel, ctx.groupRoster, ctx.fullRoster);
+    const duda = row.duda === true;
+    const nota = clean(row.nota).slice(0, 180);
+    const entry = {
+      nombrePapel,
+      nombre: match.nombre,
+      series,
+      duda,
+      nota,
+      sugerencias: match.sugerencias,
+    };
+    if (entry.nombre) {
+      const k = personKey(entry.nombre);
+      if (seenOfficial.has(k)) {
+        addAviso(`«${entry.nombre}» aparece más de una vez en la lectura de la foto. Revisa las filas.`);
+      } else {
+        seenOfficial.add(k);
+      }
+      if (duda) addAviso(`La IA duda al leer a «${entry.nombre}»${nota ? `: ${nota}` : "."}`);
+    } else if (match.fuera.length) {
+      const f = match.fuera[0];
+      entry.fuera = match.fuera;
+      addAviso(
+        `«${nombrePapel}» no está en ${ctx.groupOut}; en Corredores «${f.nombre}» está en ${f.grupos.join(", ") || "otro grupo"}. Comprueba el grupo o elige el corredor.`
+      );
+    }
+    out.push(entry);
+  }
+  if (!out.length) {
+    addAviso("No se han reconocido corredores con tiempos en la foto. Prueba con una foto más nítida, con buena luz y la hoja entera.");
+  }
+  return { titulo, pruebaLeida, corredores: out, avisos, leidos: out.length };
+}
+
+async function leerPapel(data, body, env) {
+  const groupInput = clean(body.group);
+  const eventInput = clean(body.event);
+  if (!groupInput || !eventInput) throw new HttpError(400, "Elige el grupo y la prueba antes de subir la foto.");
+  if (groupInput.length > 100 || eventInput.length > 60) throw new HttpError(400, "Algún dato de la prueba es demasiado largo.");
+  const groups = officialGroups(data);
+  const groupEntry =
+    groups.find((g) => clean(g.nombre).toLowerCase() === groupInput.toLowerCase()) ||
+    groups.find((g) => clean(g.titulo || groupTitle(g.nombre)).toLowerCase() === groupInput.toLowerCase());
+  if (!groupEntry) throw new HttpError(400, `El grupo «${groupInput}» no está en la pestaña Grupos.`);
+  const groupOut = groupEntry.nombre;
+  const events = data.pruebas && data.pruebas.length ? data.pruebas : parsePruebasTab([]);
+  const eventEntry =
+    events.find((p) => p.nombre.toLowerCase() === eventInput.toLowerCase()) ||
+    events.find((p) => normalizeEvent(p.nombre).toLowerCase() === normalizeEvent(eventInput).toLowerCase());
+  if (!eventEntry) throw new HttpError(400, `La prueba «${eventInput}» no está en la pestaña Pruebas.`);
+  const eventOut = eventEntry.nombre;
+  if (!eventEntry.soportada || !EVENT_NAMES.includes(eventOut) || eventEntry.activa === false) {
+    throw new HttpError(400, `La prueba «${eventOut}» todavía no está soportada por la web ni por el análisis (solo ${EVENT_NAMES.join(", ")}).`);
+  }
+  const image = parseImageDataUrl(body.image);
+  const is5k = eventOut === "Test 5K";
+  const groupRoster = groupRosterOf(data, groupOut);
+  if (!groupRoster.length) throw new HttpError(400, `No hay corredores en la plantilla (pestaña Corredores) para ${groupOut}.`);
+  const generated = await callGeminiVision(
+    buildPaperPrompt(eventOut, is5k),
+    image.data,
+    image.mimeType,
+    buildPaperResponseFormat(is5k).schema,
+    env
+  );
+  if (generated.status !== 200) throw new HttpError(generated.status, generated.body.error);
+  const parsed = parseVisionJson(generated.body.text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.corredores)) {
+    throw new HttpError(502, "La IA no devolvió una lectura válida de la foto. Prueba con otra foto más nítida.");
+  }
+  const out = normalizePaperExtraction(parsed, {
+    groupOut,
+    eventOut,
+    is5k,
+    groupRoster,
+    fullRoster: data.fullRoster || [],
+  });
+  return {
+    ok: true,
+    grupo: groupOut,
+    prueba: eventOut,
+    tipo: is5k ? "5k" : "series",
+    titulo: out.titulo,
+    pruebaLeida: out.pruebaLeida,
+    corredores: out.corredores,
+    avisos: out.avisos,
+    leidos: out.leidos,
+  };
+}
+
+// Configuración del guardado directo en la hoja (Apps Script).
+const SHEETS_APPEND_URL_RE = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec(?:\?.*)?$/;
+
+function sheetsAppendConfig(env) {
+  const url = env && typeof env.SHEETS_APPEND_URL === "string" ? env.SHEETS_APPEND_URL.trim() : "";
+  const token = env && typeof env.SHEETS_APPEND_TOKEN === "string" ? env.SHEETS_APPEND_TOKEN.trim() : "";
+  const configured = SHEETS_APPEND_URL_RE.test(url) && token.length >= 16;
+  return { url, token, configured };
+}
+
+async function guardarPrueba(env, body) {
+  const cfg = sheetsAppendConfig(env);
+  if (!cfg.configured) {
+    throw new HttpError(
+      409,
+      "Guardar en la hoja no está configurado en el Worker. Añade los secretos SHEETS_APPEND_URL y SHEETS_APPEND_TOKEN (mira COMO-ACTIVAR-ANALISIS-IA.md) o usa «Copiar filas».",
+      "GUARDAR_NO_CONFIGURADO"
+    );
+  }
+  // Lectura fresca de la hoja para no colar duplicados que se acaben de guardar.
+  const data = await getSheetData(env, { fresh: true });
+  const result = validateNewTest(data, body);
+  if (!result.valida) {
+    const first = result.errores && result.errores[0] && result.errores[0].mensaje ? ` (${result.errores[0].mensaje})` : "";
+    throw new HttpError(409, `Los tiempos todavía tienen errores${first}. Corrígelos y vuelve a intentarlo.`);
+  }
+  let response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SHEET_APPEND_TIMEOUT_MS);
+  try {
+    response = await fetch(cfg.url, {
+      method: "POST",
+      // text/plain evita problemas de preflight con Apps Script; el cuerpo sigue siendo JSON.
+      headers: { "Content-Type": "text/plain;charset=utf-8", Accept: "application/json" },
+      body: JSON.stringify({ token: cfg.token, sheet: "Resultados", filas: result.filas }),
+      redirect: "follow",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    console.error("rmr-club-ia guardar-prueba fetch error:", err && err.message ? err.message : err);
+    throw new HttpError(
+      502,
+      "No se pudo conectar con el guardado de la hoja (Apps Script). Comprueba SHEETS_APPEND_URL e inténtalo de nuevo, o usa «Copiar filas»."
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await response.text();
+  let out = null;
+  try {
+    out = JSON.parse(text);
+  } catch {
+    out = null;
+  }
+  if (!response.ok || !out || out.ok !== true) {
+    const detail =
+      out && typeof out.error === "string" && out.error
+        ? out.error
+        : `Apps Script respondió HTTP ${response.status}${out ? "" : " sin JSON válido"}. Revisa que el Web App esté desplegado con acceso «Cualquier persona» y que la URL acabe en /exec.`;
+    throw new HttpError(502, `No se pudo guardar en la hoja: ${detail} Prueba «Copiar filas» o inténtalo de nuevo.`);
+  }
+  // La hoja ya tiene las filas: la próxima lectura debe ser fresca.
+  sheetCache = { data: null, at: 0, sheetId: "" };
+  const added = Number.isFinite(Number(out.added)) ? Number(out.added) : result.filas.length;
+  const skipped = Number.isFinite(Number(out.skipped)) ? Number(out.skipped) : 0;
+  const total = Number.isFinite(Number(out.total)) ? Number(out.total) : result.filas.length;
+  return {
+    ok: true,
+    guardadas: added,
+    omitidas: skipped,
+    total,
+    filas: result.filas.length,
+    corredores: result.resumen.corredores,
+    destino: result.destino,
+    mensaje:
+      skipped > 0
+        ? `Se guardaron ${added} filas en la hoja; ${skipped} ya estaban y no se duplicaron.`
+        : `Se guardaron ${added} filas en la hoja.`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +1510,7 @@ function buildRunnerFacts(data, body) {
   const allEv = evolutionByType(pruebas.map((p) => ({ label: p.item.prueba, tipo: p.tipo, eq5k: p.eq5k })));
 
   return {
-    nota: "Datos solo de este corredor: no hay comparaciones con otros corredores ni con medias de grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba); un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. La comparación principal es entre pruebas del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeries, variacionPrimeraAUltimaSegundos positivo = la última fue más rápida que la primera.",
+    nota: "Datos solo de este corredor: no hay comparaciones con otros corredores ni con medias de grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel a partir de la distancia de cada prueba); un valor negativo indica mejora (menos segundos por kilómetro). Las series se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. La comparación principal es entre pruebas del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeries, variacionPrimeraAUltimaSegundos positivo = la última fue más rápida que la primera; ultimaEsLaMejor indica si la última fue la mejor serie, bacheFinal = true si tocó su mejor tiempo antes de la última y terminó más lento, y progresionLimpia = true si cada serie fue más rápida que la anterior.",
     meta: {
       tipo: "corredor",
       titulo: runner,
@@ -859,7 +1818,7 @@ function buildTestFacts(data, body) {
   const missing = data.roster.filter((r) => !participantNames.has(r.nombre));
 
   return {
-    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. Las series de cada corredor se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. Los grupos van en orden natural, sin ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelClub y en el patronDeSeries de cada grupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera.",
+    nota: "Las variaciones de progreso se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. Las series de cada corredor se resumen por la media de sus series y el Test 5K por su mejor 5K, igual que en la web. Los grupos van en orden natural, sin ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelClub y en el patronDeSeries de cada grupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera; deMenosAMasConUltimaComoMejor cuenta a quienes mejoran de primera a última y además tienen la última como la mejor; conBacheFinal cuenta a quienes tocaron su mejor tiempo antes de la última; progresionLimpia cuenta a quienes bajaron el tiempo en cada serie.",
     meta: {
       tipo,
       titulo: `${current.month} · ${current.event}`,
@@ -1031,7 +1990,7 @@ function buildGroupFacts(data, body) {
   };
 
   return {
-    nota: "Informe interno de un solo grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. La comparación principal es con la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. El objetivo es el progreso y el apoyo, no la competición ni el ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelGrupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera.",
+    nota: "Informe interno de un solo grupo. Las variaciones se miden sobre el ritmo equivalente 5K (estimación de Riegel); un valor negativo indica mejora. La comparación principal es con la prueba anterior del mismo tipo (series con series; Test 5K con Test 5K) y entre trimestres. El objetivo es el progreso y el apoyo, no la competición ni el ranking. Criterio del entrenador en las series: ir de menos a más (últimas repeticiones más rápidas que las primeras); no se busca clavar el mismo tiempo desde la primera repetición. En patronDeSeriesDelGrupo, mediaVariacionPrimeraAUltimaSegundos positivo = de media la última serie fue más rápida que la primera; deMenosAMasConUltimaComoMejor cuenta a quienes mejoran de primera a última y además tienen la última como la mejor; conBacheFinal cuenta a quienes tocaron su mejor tiempo antes de la última; progresionLimpia cuenta a quienes bajaron el tiempo en cada serie.",
     meta: {
       tipo: "grupo",
       titulo: `${current.month} · ${current.event}`,
@@ -1149,7 +2108,7 @@ function buildPrompt(path, facts) {
 
 Enfoque:
 - Esto NO es una competición entre corredores: el objetivo es que cada persona vea su progreso trimestre a trimestre y prueba a prueba respecto a sí misma.
-- ${SERIES_CRITERION} En cada prueba de series, el JSON trae "patronDeSeries" (primeraSerie, ultimaSerie, variacionPrimeraAUltimaSegundos —positivo = la última fue más rápida—, tendencia y pasosMasRapidos/pasosMasLentos): úsalo para valorar si el corredor fue de menos a más; si lo fue, refuérzalo; si fue "de más a menos" o "similar", coméntalo sin dramatizar y sugiere empezar más suave para acabar más fuerte.
+- ${SERIES_CRITERION} En cada prueba de series, el JSON trae "patronDeSeries" (primeraSerie, ultimaSerie, variacionPrimeraAUltimaSegundos —positivo = la última fue más rápida—, tendencia, pasosMasRapidos/pasosMasLentos, mejorSerie, mejorTiempo, ultimaEsLaMejor, bacheFinal y progresionLimpia): úsalo para valorar si el corredor fue de menos a más de verdad (tendencia "de menos a más" con ultimaEsLaMejor=true y bacheFinal=false). Si lo hizo, refuérzalo. Si acaba mejor de lo que empieza pero bacheFinal=true (su mejor serie fue anterior y la última bajó), dilo con claridad y sin dramatizar: empezó bien pero no remató; sugiere guardar fuerzas para la última. Si fue "de más a menos" o "similar", coméntalo sin dramatizar y sugiere empezar más suave para acabar más fuerte.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas, pruebas ni nombres; si falta información, dilo con naturalidad.
 - En el JSON solo están los datos de este corredor: no compares con otros corredores, no menciones rankings, podios, puestos ni medias del grupo. Prohibido hablar de "los demás" o de competir.
 - Español de España, tono cercano, motivador y honesto. Habla directamente al corredor ("has...", "tu...").
@@ -1182,7 +2141,7 @@ Qué incluir:
 - Si hay prueba anterior comparable, comenta cuántos corredores mejoran y la variación media del ritmo equivalente 5K del club (un valor negativo es mejora).
 - Menciona la evolución del club en el trimestre si aporta ("evolucionDelClub").
 - No hables de ausencias ni de quienes empeoran o retroceden.
-- Si mencionas las series o propones entrenamientos, ten en cuenta el criterio del entrenador: en las series se va de menos a más (no se busca clavar el mismo tiempo desde la primera repetición).
+- Si mencionas las series o propones entrenamientos, ten en cuenta el criterio del entrenador: en las series se va de menos a más (empezar algo más contenido y acabar con la última repetición como la más rápida; no se busca clavar el mismo tiempo desde la primera repetición).
 - Termina con una frase de ánimo para el siguiente test. Puedes añadir 1 o 2 hashtags del club (por ejemplo #RunnersMadridRío).
 
 Formato:
@@ -1198,7 +2157,7 @@ ${data}`;
 
 Enfoque:
 - El objetivo es ver cómo progresa el grupo trimestre a trimestre y detectar quién necesita apoyo; no es una competición ni un ranking.
-- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelGrupo" (cuántos corredores fueron de menos a más, similares o de más a menos, y la variación media primera→última): úsalo al comentar las series del grupo. En "Propuestas para las próximas semanas", si propones series, que sean con progresión de menos a más.
+- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelGrupo" (corredoresConSeries, deMenosAMas, deMenosAMasConUltimaComoMejor, similar, deMasAMenos, ultimaEsLaMejor, conBacheFinal, progresionLimpia y mediaVariacionPrimeraAUltimaSegundos): úsalo al comentar las series del grupo, distinguiendo a quienes acaban mejor que empiezan de quienes van de menos a más de verdad (última como la mejor, sin bache final). En "Propuestas para las próximas semanas", si propones series, que sean con progresión de menos a más.
 - Usa SOLO los datos del JSON. No inventes marcas, fechas ni nombres; si algo no está, dilo.
 - Español de España, tono profesional, claro y constructivo, hablando al entrenador.
 
@@ -1220,7 +2179,7 @@ ${data}`;
 
 Reglas:
 - Español de España, tono profesional, claro y directo.
-- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelClub" (resumen del club) y "patronDeSeries" en cada grupo de "porGrupo": úsalos si aportan (cuántos corredores van de menos a más, similares o de más a menos). En "Propuestas", si propones series, que sean con progresión de menos a más.
+- ${SERIES_CRITERION} Si la prueba es de series, el JSON trae "patronDeSeriesDelClub" (resumen del club) y "patronDeSeries" en cada grupo de "porGrupo": úsalos si aportan (cuántos corredores van de menos a más, deMenosAMasConUltimaComoMejor, similares o de más a menos; cuántos tienen conBacheFinal o progresionLimpia). Distingue acabar mejor que se empieza de ir de menos a más de verdad (última serie como la mejor). En "Propuestas", si propones series, que sean con progresión de menos a más.
 - Estructura con encabezados en **negrita**: **Resumen del test**, **Por grupos**, **Progreso**, **Evolución en el trimestre**, **Ausencias** y **Propuestas para las próximas semanas**. Usa listas con guiones ("- ") donde ayude.
 - Cita cifras concretas (participantes, tiempos y ritmos en mm:ss, variaciones en s/km). Las variaciones de progreso son del ritmo equivalente 5K: un valor negativo indica mejora. No compares directamente ritmos de pruebas de distinta distancia.
 - En "Por grupos", comenta cada grupo con sus participantes, su ritmo equivalente 5K medio y, si existe, su variación frente a la prueba anterior; sin presentarlo como una competición ni un ranking entre grupos.
@@ -1275,8 +2234,17 @@ function resolveThinkingLevel(env) {
 }
 
 // Una llamada a Gemini (Interactions API). Devuelve { ok:true, text } o { ok:false, retriable, status, body }.
-async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
+// options.image (base64) + options.mimeType añaden la foto; options.responseFormat pide JSON con esquema.
+async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs, options = {}) {
+  const vision = typeof options.image === "string" && options.image.length > 0;
   const payload = { model, input: prompt, store: false };
+  if (vision) {
+    payload.input = [
+      { type: "text", text: prompt },
+      { type: "image", data: options.image, mime_type: options.mimeType || "image/jpeg" },
+    ];
+    if (options.responseFormat) payload.response_format = options.responseFormat;
+  }
   if (thinkingLevel) payload.generation_config = { thinking_level: thinkingLevel };
 
   let response;
@@ -1288,6 +2256,7 @@ async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
         Accept: "application/json",
         "x-goog-api-key": apiKey,
         "User-Agent": "aistudio-build",
+        ...(vision ? { "Api-Revision": "2026-05-20" } : {}),
       },
       body: JSON.stringify(payload),
       signal: buildAbortSignal(timeoutMs),
@@ -1340,7 +2309,11 @@ async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
         ok: false,
         retriable: false,
         status: 400,
-        body: { error: "Gemini rechazó la solicitud. Revisa la variable GEMINI_MODEL del Worker." },
+        body: {
+          error: vision
+            ? "Gemini rechazó la lectura de la foto. Prueba con otra imagen más nítida o revisa la variable GEMINI_MODEL del Worker."
+            : "Gemini rechazó la solicitud. Revisa la variable GEMINI_MODEL del Worker.",
+        },
       };
     }
     if (response.status === 404 || /NOT_FOUND|not found/i.test(haystack)) {
@@ -1368,7 +2341,7 @@ async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
       ok: false,
       retriable: true,
       status: 502,
-      body: { error: "No se pudo generar el análisis con IA." },
+      body: { error: vision ? "No se pudo leer la foto con IA. Inténtalo de nuevo." : "No se pudo generar el análisis con IA." },
     };
   }
 
@@ -1379,13 +2352,17 @@ async function callGeminiOnce(apiKey, model, prompt, thinkingLevel, timeoutMs) {
       ok: false,
       retriable: true,
       status: 502,
-      body: { error: "El modelo no devolvió texto en la respuesta. Inténtalo de nuevo." },
+      body: {
+        error: vision
+          ? "El modelo no devolvió ninguna lectura de la foto. Prueba con otra imagen más nítida."
+          : "El modelo no devolvió texto en la respuesta. Inténtalo de nuevo.",
+      },
     };
   }
   return { ok: true, text };
 }
 
-async function callGemini(prompt, env) {
+async function callGeminiRequest(prompt, env, options = {}) {
   const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
   if (!apiKey) {
     return {
@@ -1402,21 +2379,41 @@ async function callGemini(prompt, env) {
   const fallbackRaw =
     env && typeof env.GEMINI_FALLBACK_MODEL === "string" ? env.GEMINI_FALLBACK_MODEL.trim() : null;
   const fallbackModel = fallbackRaw === null ? DEFAULT_GEMINI_FALLBACK_MODEL : fallbackRaw;
+  const firstTimeout = Number.isFinite(options.firstTimeoutMs) && options.firstTimeoutMs > 0 ? options.firstTimeoutMs : GEMINI_TIMEOUT_MS;
+  const fallbackTimeout =
+    Number.isFinite(options.fallbackTimeoutMs) && options.fallbackTimeoutMs > 0
+      ? options.fallbackTimeoutMs
+      : GEMINI_FALLBACK_TIMEOUT_MS;
 
   // 1) Modelo principal (con nivel de razonamiento bajo para que responda rápido).
-  const first = await callGeminiOnce(apiKey, model, prompt, thinkingLevel, GEMINI_TIMEOUT_MS);
+  const first = await callGeminiOnce(apiKey, model, prompt, thinkingLevel, firstTimeout, options);
   if (first.ok) return { status: 200, body: { text: first.text } };
 
   // 2) Si el fallo es recuperable (timeout, sobrecarga, cuota del modelo, modelo no disponible),
   //    probamos un modelo alternativo más rápido dentro del tiempo que queda.
   if (first.retriable && fallbackModel && fallbackModel !== model) {
     console.warn(`rmr-club-ia reintento con ${fallbackModel} tras fallo de ${model} (${first.status})`);
-    const second = await callGeminiOnce(apiKey, fallbackModel, prompt, thinkingLevel, GEMINI_FALLBACK_TIMEOUT_MS);
+    const second = await callGeminiOnce(apiKey, fallbackModel, prompt, thinkingLevel, fallbackTimeout, options);
     if (second.ok) return { status: 200, body: { text: second.text } };
     console.error(`rmr-club-ia fallback ${fallbackModel} falló:`, second.status, second.body && second.body.error);
   }
 
   return { status: first.status, body: first.body };
+}
+
+async function callGemini(prompt, env) {
+  return callGeminiRequest(prompt, env, {});
+}
+
+// Gemini con visión: lee la foto del papel y devuelve el texto (JSON pedido con response_format).
+async function callGeminiVision(prompt, imageBase64, mimeType, schema, env) {
+  return callGeminiRequest(prompt, env, {
+    image: imageBase64,
+    mimeType,
+    responseFormat: { type: "text", mime_type: "application/json", schema },
+    firstTimeoutMs: VISION_TIMEOUT_MS,
+    fallbackTimeoutMs: VISION_FALLBACK_TIMEOUT_MS,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,7 +2490,12 @@ function fmtPace(secondsPerKm) {
   return `${fmtTime(secondsPerKm)} min/km`;
 }
 
-// Patrón de unas series: "de menos a más" = la última repetición es más rápida que la primera.
+// Patrón de unas series según el criterio del entrenador ("de menos a más"):
+//   - tendencia compara la última con la primera (positivo = última más rápida).
+//   - ultimaEsLaMejor indica si la última repetición fue la más rápida de todas.
+//   - bacheFinal = tocó su mejor tiempo antes de la última y terminó más lento:
+//     acaba mejor que empieza, pero no es "de menos a más de verdad".
+//   - progresionLimpia = cada serie fue más rápida que la anterior.
 function seriesPatternOf(rows) {
   const ordered = (rows || []).slice().sort((a, b) => splitOrder(a.split) - splitOrder(b.split));
   if (ordered.length < 2) return null;
@@ -1507,6 +2509,11 @@ function seriesPatternOf(rows) {
     if (times[i] < times[i - 1]) pasosMasRapidos++;
     else if (times[i] > times[i - 1]) pasosMasLentos++;
   }
+  const best = Math.min(...times);
+  const bestIndex = times.indexOf(best); // primera vez que se logra el mejor tiempo
+  const ultimaEsLaMejor = last === best;
+  const bacheFinal = !ultimaEsLaMejor;
+  const progresionLimpia = pasosMasLentos === 0 && diff > 0;
   return {
     primeraSerie: fmtTime(first),
     ultimaSerie: fmtTime(last),
@@ -1514,6 +2521,11 @@ function seriesPatternOf(rows) {
     tendencia: diff >= 2 ? "de menos a más" : diff <= -2 ? "de más a menos" : "similar",
     pasosMasRapidos,
     pasosMasLentos,
+    mejorSerie: ordered[bestIndex] ? ordered[bestIndex].split : `Serie ${bestIndex + 1}`,
+    mejorTiempo: fmtTime(best),
+    ultimaEsLaMejor,
+    bacheFinal,
+    progresionLimpia,
   };
 }
 
@@ -1523,8 +2535,12 @@ function summarizeSeriesPatterns(results) {
   return {
     corredoresConSeries: patterns.length,
     deMenosAMas: patterns.filter((p) => p.tendencia === "de menos a más").length,
+    deMenosAMasConUltimaComoMejor: patterns.filter((p) => p.tendencia === "de menos a más" && p.ultimaEsLaMejor).length,
     similar: patterns.filter((p) => p.tendencia === "similar").length,
     deMasAMenos: patterns.filter((p) => p.tendencia === "de más a menos").length,
+    ultimaEsLaMejor: patterns.filter((p) => p.ultimaEsLaMejor).length,
+    conBacheFinal: patterns.filter((p) => p.bacheFinal).length,
+    progresionLimpia: patterns.filter((p) => p.progresionLimpia).length,
     mediaVariacionPrimeraAUltimaSegundos: round1(mean(patterns.map((p) => p.variacionPrimeraAUltimaSegundos))),
   };
 }

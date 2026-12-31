@@ -18,7 +18,7 @@
     />
     <link rel="icon" href="./favicon.ico" />
     <link rel="alternate icon" href="./favicon.png" type="image/png" />
-    <link rel="stylesheet" href="./ia.css?v=2" />
+    <link rel="stylesheet" href="./ia.css?v=4" />
     <script>
       window.RMR_IA_URL = "https://rmr-club-ia.josegose2021.workers.dev";
     </script>
@@ -79,7 +79,7 @@
           </p>
         </div>
 
-        <div class="ia-tabs" role="tablist" aria-label="Tipo de análisis">
+        <div class="ia-tabs" role="tablist" aria-label="Secciones del panel">
           <button
             type="button"
             class="ia-tab"
@@ -101,6 +101,17 @@
             data-tab="grupo"
           >
             Por grupo
+          </button>
+          <button
+            type="button"
+            class="ia-tab"
+            id="tab-nueva"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-nueva"
+            data-tab="nueva"
+          >
+            Nueva prueba
           </button>
         </div>
 
@@ -244,6 +255,198 @@
           </div>
         </section>
 
+        <!-- Nueva prueba -->
+        <section id="panel-nueva" class="ia-panel" role="tabpanel" aria-labelledby="tab-nueva" hidden>
+          <div class="ia-card">
+            <div class="ia-grid np-selects">
+              <div class="ia-field">
+                <label class="ia-label" for="np-group">Grupo</label>
+                <select id="np-group" class="ia-select" disabled>
+                  <option value="">Cargando grupos…</option>
+                </select>
+              </div>
+              <div class="ia-field">
+                <label class="ia-label" for="np-event">Prueba</label>
+                <select id="np-event" class="ia-select" disabled>
+                  <option value="">Cargando pruebas…</option>
+                </select>
+              </div>
+              <div class="ia-field">
+                <label class="ia-label" for="np-month">Mes</label>
+                <select id="np-month" class="ia-select" disabled>
+                  <option value="">Cargando…</option>
+                </select>
+              </div>
+            </div>
+            <details class="np-more" id="np-more">
+              <summary>Opciones de la hoja (temporada y trimestre)</summary>
+              <div class="ia-grid np-more-grid">
+                <div class="ia-field">
+                  <label class="ia-label" for="np-season">Temporada</label>
+                  <select id="np-season" class="ia-select" disabled>
+                    <option value="">Cargando…</option>
+                  </select>
+                </div>
+                <div class="ia-field">
+                  <label class="ia-label" for="np-quarter">Trimestre</label>
+                  <select id="np-quarter" class="ia-select" disabled>
+                    <option value="">Cargando…</option>
+                  </select>
+                </div>
+              </div>
+              <p class="ia-hint">
+                El trimestre se ajusta solo al mes (Trimestre 1 = octubre–diciembre; 2 = enero–marzo;
+                3 = abril–septiembre). Solo hace falta tocarlo si la hoja lo tiene de otra forma.
+              </p>
+            </details>
+            <p class="np-destino" id="np-destino" hidden></p>
+          </div>
+
+          <div id="np-loading" class="ia-loading" hidden>
+            <span class="ia-spinner" aria-hidden="true"></span>
+            <span id="np-loading-text">Cargando listas oficiales…</span>
+          </div>
+
+          <div id="np-error" class="ia-alert" role="alert" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+              <path d="M12 9v4" />
+              <path d="M12 17h.01" />
+            </svg>
+            <span id="np-error-text"></span>
+            <button type="button" class="ia-btn ghost small" id="np-retry" hidden>Reintentar</button>
+          </div>
+
+          <div id="np-workspace" hidden>
+            <section class="ia-card np-photo-card" id="np-photo-card" aria-labelledby="np-step1-title">
+              <div class="np-step-head">
+                <p class="np-step-kicker">Paso 1</p>
+                <h2 class="np-step-title" id="np-step1-title">Haz una foto del papel</h2>
+                <p class="ia-hint" id="np-photo-hint">
+                  Escribe los tiempos en una hoja como siempre y hazle una foto. La IA lee los nombres y los
+                  tiempos, tú los revisas y se guardan en la hoja. Antes de empezar, elige el grupo, la prueba y el mes.
+                </p>
+              </div>
+              <input type="file" id="np-file" class="np-file" accept="image/*" hidden />
+              <div id="np-drop" class="np-drop">
+                <div id="np-drop-empty" class="np-drop-empty">
+                  <svg class="np-drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z" />
+                    <circle cx="12" cy="13" r="3.5" />
+                  </svg>
+                  <p class="np-drop-title" id="np-drop-title">Arrastra aquí la foto o elige una</p>
+                  <p class="ia-hint" id="np-drop-hint">
+                    En el móvil, pulsa el botón y elige «Hacer foto» o la galería. También puedes pegar una
+                    imagen con Ctrl+V. La foto se comprime en tu dispositivo antes de enviarse.
+                  </p>
+                  <button type="button" class="ia-btn primary" id="np-pick" disabled>Hacer foto o elegir imagen</button>
+                </div>
+                <div id="np-preview-wrap" class="np-preview-wrap" hidden>
+                  <img id="np-preview" class="np-preview" alt="Foto del papel lista para leer" />
+                  <div class="np-preview-side">
+                    <p class="np-preview-meta" id="np-preview-meta"></p>
+                    <div class="ia-actions">
+                      <button type="button" class="ia-btn primary" id="np-read-again" hidden>Leer la foto con IA</button>
+                      <button type="button" class="ia-btn ghost" id="np-change">Cambiar foto</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="np-reading" class="ia-loading" hidden>
+                <span class="ia-spinner" aria-hidden="true"></span>
+                <span id="np-reading-text">La IA está leyendo la foto…</span>
+              </div>
+              <div id="np-read-error" class="ia-alert" role="alert" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+              <path d="M12 9v4" />
+              <path d="M12 17h.01" />
+            </svg>
+                <span id="np-read-error-text"></span>
+              </div>
+            </section>
+
+            <div id="np-read-notes" class="np-warnings np-read-notes" hidden></div>
+
+            <div id="np-success" class="ia-result np-success" hidden>
+              <p class="ia-result-kicker">Guardado</p>
+              <h2 class="ia-result-title" id="np-success-title">Guardado en la hoja</h2>
+              <p class="np-success-text" id="np-success-text"></p>
+              <div class="ia-actions">
+                <button type="button" class="ia-btn primary" id="np-again">Otra prueba</button>
+              </div>
+            </div>
+
+            <section class="ia-card np-grid-card" id="np-grid-card" aria-labelledby="np-step2-title" hidden>
+              <div class="np-grid-head">
+                <div>
+                  <p class="np-step-kicker">Paso 2</p>
+                  <h2 class="np-step-title" id="np-step2-title">Revisa lo que ha leído la IA</h2>
+                  <p class="ia-hint" id="np-grid-sub"></p>
+                </div>
+                <button type="button" class="ia-btn ghost small" id="np-clear">Empezar de nuevo</button>
+              </div>
+              <div class="np-table-wrap">
+                <table class="np-table" id="np-table" aria-label="Tiempos leídos de la foto">
+                  <thead id="np-thead"></thead>
+                  <tbody id="np-tbody"></tbody>
+                </table>
+              </div>
+              <div class="np-add-row">
+                <div class="ia-field np-add-field">
+                  <label class="ia-label" for="np-add-select">Añadir corredor</label>
+                  <select id="np-add-select" class="ia-select">
+                    <option value="">Elige corredor…</option>
+                  </select>
+                </div>
+                <button type="button" class="ia-btn ghost" id="np-add-series" hidden>+ Añadir serie</button>
+              </div>
+
+              <div class="np-status" id="np-status">
+                <div class="np-status-head">
+                  <span id="np-status-spinner" class="ia-spinner np-status-spinner" aria-hidden="true" hidden></span>
+                  <h3 class="np-status-title" id="np-status-title" aria-live="polite"></h3>
+                </div>
+                <p class="ia-hint np-status-sub" id="np-status-sub" hidden></p>
+                <div id="np-errors" class="np-errors" hidden></div>
+                <div id="np-warnings" class="np-warnings" hidden></div>
+                <div id="np-verify-error" class="np-errors np-inline-error" role="alert" hidden>
+                  <span id="np-verify-error-text"></span>
+                  <button type="button" class="ia-btn ghost small" id="np-verify-retry">Reintentar</button>
+                </div>
+                <div id="np-save-error" class="np-errors np-inline-error" role="alert" hidden></div>
+                <div class="ia-actions np-status-actions">
+                  <button type="button" class="ia-btn primary" id="np-save" hidden disabled>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" />
+                      <path d="M17 21v-8H7v8M7 3v5h8" />
+                    </svg>
+                    <span>Guardar en la hoja</span>
+                  </button>
+                  <button type="button" class="ia-btn" id="np-copy" disabled>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="11" height="11" rx="2" />
+                      <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                    </svg>
+                    <span>Copiar filas</span>
+                  </button>
+                </div>
+                <p class="ia-hint" id="np-save-hint" hidden></p>
+                <details class="np-details" id="np-details">
+                  <summary>Ver filas para pegar en la hoja (TSV), avisos y quién no tiene tiempos</summary>
+                  <p class="ia-hint np-details-empty" id="np-details-empty">Cuando todo esté listo verás aquí las filas que se van a guardar.</p>
+                  <label class="np-check" id="np-header-wrap" hidden>
+                    <input type="checkbox" id="np-header" />
+                    <span>Incluir cabecera de columnas al copiar (Temporada, Trimestre, …)</span>
+                  </label>
+                  <pre class="np-tsv" id="np-tsv" hidden></pre>
+                  <p class="np-sin" id="np-sin" hidden></p>
+                </details>
+              </div>
+            </section>
+          </div>
+        </section>
+
         <p class="ia-disclaimer">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="10" />
@@ -264,6 +467,6 @@
       </footer>
     </div>
 
-    <script src="./ia.js?v=2" defer></script>
+    <script src="./ia.js?v=4" defer></script>
   </body>
 </html>

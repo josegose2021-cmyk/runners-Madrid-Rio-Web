@@ -687,6 +687,77 @@
     });
   }
 
+  // Clave de opción para un invitado de otro grupo: pareja nombre + grupo oficial
+  // (cada Nombre+Grupo es una ficha distinta; puede haber varias personas con el mismo nombre).
+  var GUEST_PREFIX = "__g__";
+  var GUEST_SEP = "||";
+  function guestKey(nombre, grupo) {
+    return GUEST_PREFIX + String(grupo || "") + GUEST_SEP + String(nombre || "");
+  }
+  function parseGuestKey(value) {
+    var v = String(value || "");
+    if (v.indexOf(GUEST_PREFIX) !== 0) return null;
+    var rest = v.slice(GUEST_PREFIX.length);
+    var pos = rest.indexOf(GUEST_SEP);
+    if (pos < 0) return null;
+    return { grupo: rest.slice(0, pos), nombre: rest.slice(pos + GUEST_SEP.length) };
+  }
+  function rowDestGroup(row) {
+    if (row && row.nuevo !== true && row.grupo) return String(row.grupo).trim();
+    return String(($("np-group") && $("np-group").value) || "").trim();
+  }
+  // Corredores de Corredores que NO son del grupo elegido: una entrada por cada
+  // pareja nombre+grupo. Se pueden añadir como invitados y se guardan en SU grupo.
+  function rosterOthersFor(group) {
+    var data = state.np.data;
+    if (!data) return [];
+    var key = String(group || "").trim().toLowerCase();
+    var out = [];
+    (data.roster || []).forEach(function (r, idx) {
+      var titles = Array.isArray(r.gruposTitulo) && r.gruposTitulo.length ? r.gruposTitulo : r.grupos || [];
+      (r.grupos || []).forEach(function (g, gi) {
+        if (String(g).trim().toLowerCase() === key) return;
+        out.push({
+          nombre: r.nombre,
+          grupo: g,
+          grupoTitulo: titles[gi] || g,
+          oculto: r.oculto === true,
+          order: idx,
+          groupOrder: gi,
+        });
+      });
+    });
+    return out;
+  }
+  function guestMetaText(row) {
+    if (!row || row.nuevo === true || !row.grupo) return "";
+    var hidden = false;
+    var others = rosterOthersFor($("np-group") ? $("np-group").value : "");
+    for (var i = 0; i < others.length; i++) {
+      if (others[i].nombre === row.nombre && others[i].grupo === row.grupo) {
+        hidden = others[i].oculto === true;
+        break;
+      }
+    }
+    return "Invitado · se guardará en " + row.grupo + " (su grupo" + (hidden ? "; seguirá oculto en la web" : "") + ")";
+  }
+
+  function runnerGroupsLabel(r) {
+    var titles = Array.isArray(r.gruposTitulo) && r.gruposTitulo.length ? r.gruposTitulo : r.grupos || [];
+    return titles.join(", ");
+  }
+
+  // Devuelve el corredor de Corredores (del grupo o de otro) con ese nombre exacto.
+  function rosterRunnerByName(name) {
+    var data = state.np.data;
+    if (!data || !name) return null;
+    var list = data.roster || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].nombre === name) return list[i];
+    }
+    return null;
+  }
+
   function newNuevaRow(partial) {
     var p = partial || {};
     var series = [];
@@ -696,7 +767,9 @@
     return {
       id: "r" + ++state.np.rowSeq,
       nombre: p.nombre || "",
+      grupo: p.grupo || "",
       nombrePapel: p.nombrePapel || "",
+      nuevo: p.nuevo === true,
       series: series,
       duda: p.duda === true,
       nota: p.nota || "",
@@ -736,7 +809,32 @@
           break;
         }
       }
-      if (!row.nombre) {
+      var isNew = row.nuevo === true;
+      var runnerName = isNew ? String(row.nombre || "").replace(/\s+/g, " ").trim() : row.nombre;
+      if (isNew) {
+        if (!runnerName) {
+          localErrors.push({
+            mensaje:
+              "Fila " +
+              (idx + 1) +
+              (row.nombrePapel ? " («" + row.nombrePapel + "»)" : "") +
+              ": escribe el nombre del corredor nuevo.",
+            rowId: row.id,
+            runner: "",
+            split: "",
+          });
+          return;
+        }
+        if (runnerName.length < 2) {
+          localErrors.push({
+            mensaje: "Fila " + (idx + 1) + ": el nombre del corredor nuevo es demasiado corto.",
+            rowId: row.id,
+            runner: "",
+            split: "",
+          });
+          return;
+        }
+      } else if (!row.nombre) {
         if (any) {
           localErrors.push({
             mensaje:
@@ -752,12 +850,22 @@
         return;
       }
       if (!any) {
-        localErrors.push({ mensaje: row.nombre + ": no tiene ningún tiempo.", rowId: row.id, runner: row.nombre, split: "" });
+        localErrors.push({
+          mensaje: (runnerName || "Corredor nuevo") + ": no tiene ningún tiempo.",
+          rowId: row.id,
+          runner: runnerName || "",
+          split: "",
+        });
         return;
       }
+      var grupoDest = !isNew && row.grupo ? String(row.grupo).trim() : "";
       for (var c = 0; c < np.cols; c++) {
         var value = String(row.series[c] == null ? "" : row.series[c]).trim();
-        if (value) rows.push({ runner: row.nombre, split: nuevaSplitFor(c, is5k), time: value });
+        if (value) {
+          var item = { runner: runnerName, split: nuevaSplitFor(c, is5k), time: value, nuevo: isNew };
+          if (grupoDest) item.grupo = grupoDest;
+          rows.push(item);
+        }
       }
     });
     return { rows: rows, localErrors: localErrors };
@@ -961,7 +1069,7 @@
         var msg = (data && typeof data.error === "string" && data.error) || "No se pudo leer la foto (HTTP " + out.status + ").";
         if (out.status === 404) {
           msg =
-            "El Worker todavía no ofrece la lectura de fotos. Sube la versión 6 de rmr-club-ia.js a Cloudflare y pulsa «Reintentar».";
+            "El Worker todavía no ofrece la lectura de fotos. Sube la versión 8 de rmr-club-ia.js a Cloudflare y pulsa «Reintentar».";
         }
         throw new Error(msg);
       }
@@ -1092,6 +1200,7 @@
     runners.forEach(function (r) {
       hiddenByName[r.nombre] = r.oculto === true;
     });
+    var othersAll = rosterOthersFor(group);
 
     $("np-grid-sub").textContent =
       group +
@@ -1100,7 +1209,7 @@
       " · " +
       np.rows.length +
       (np.rows.length === 1 ? " corredor leído de la foto" : " corredores leídos de la foto") +
-      ". Cambia un nombre en la lista, corrige un tiempo o quita quien no corresponda: se comprueba solo.";
+      ". Cambia un nombre en la lista, corrige un tiempo o quita quien no corresponda: se comprueba solo. Si alguien vino de otro grupo, elígelo en «Otros grupos (invitados)» y se guardará en su grupo; si es nuevo, en «Nuevo corredor».";
 
     var headRow = document.createElement("tr");
     var thRunner = document.createElement("th");
@@ -1137,44 +1246,122 @@
       ph.textContent = row.nombrePapel ? "Elige corredor… (papel: " + row.nombrePapel + ")" : "Elige corredor…";
       sel.appendChild(ph);
 
-      var addOption = function (parent, name) {
+      var addOption = function (parent, name, oculto) {
         var opt = document.createElement("option");
         opt.value = name;
-        opt.textContent = name + (hiddenByName[name] ? " (oculto)" : "");
-        if (row.nombre === name) opt.selected = true;
+        opt.textContent = name + (oculto ? " (oculto)" : "");
+        if (row.nuevo !== true && !row.grupo && row.nombre === name) opt.selected = true;
         parent.appendChild(opt);
       };
-      var inGroup = !!row.nombre && runnerNames.indexOf(row.nombre) !== -1;
+      var addGuestOption = function (parent, r) {
+        var opt = document.createElement("option");
+        opt.value = guestKey(r.nombre, r.grupo);
+        opt.textContent = r.nombre + " · " + r.grupo + (r.oculto === true ? " (oculto)" : "");
+        if (row.nuevo !== true && row.grupo === r.grupo && row.nombre === r.nombre) opt.selected = true;
+        parent.appendChild(opt);
+      };
+      var inGroup = !!row.nombre && !row.grupo && runnerNames.indexOf(row.nombre) !== -1;
       var sug = (row.sugerencias || []).filter(function (n) {
         return runnerNames.indexOf(n) !== -1 && n !== row.nombre;
       });
-      if (!row.nombre && sug.length) {
+      if (!row.nombre && row.nuevo !== true && sug.length) {
         var gSug = document.createElement("optgroup");
         gSug.label = "Sugerencias";
         sug.forEach(function (n) {
-          addOption(gSug, n);
+          addOption(gSug, n, hiddenByName[n]);
         });
         sel.appendChild(gSug);
         var gRest = document.createElement("optgroup");
         gRest.label = "Resto del grupo";
         runnerNames.forEach(function (n) {
-          if (sug.indexOf(n) === -1) addOption(gRest, n);
+          if (sug.indexOf(n) === -1) addOption(gRest, n, hiddenByName[n]);
         });
         sel.appendChild(gRest);
       } else {
         runnerNames.forEach(function (n) {
-          addOption(sel, n);
+          addOption(sel, n, hiddenByName[n]);
         });
       }
-      if (row.nombre && !inGroup) {
+      if (othersAll.length) {
+        // Invitados puntuales: primero la pareja nombre+grupo que la lectura de la foto
+        // dejó fuera del grupo; después el resto (no ocultos y, al final, ocultos).
+        var fueraRank = {};
+        var fueraNameRank = {};
+        var fueraSeq = 0;
+        (row.fuera || []).forEach(function (f) {
+          if (!f || !f.nombre) return;
+          if (f.grupo) {
+            var fk = guestKey(f.nombre, f.grupo);
+            if (!(fk in fueraRank)) fueraRank[fk] = fueraSeq++;
+          } else if (!(f.nombre in fueraNameRank)) {
+            fueraNameRank[f.nombre] = fueraSeq++;
+          }
+        });
+        var rankOf = function (r) {
+          var k = guestKey(r.nombre, r.grupo);
+          if (k in fueraRank) return fueraRank[k];
+          if (r.nombre in fueraNameRank) return fueraNameRank[r.nombre];
+          return -1;
+        };
+        var others = othersAll.slice().sort(function (a, b) {
+          var ra = rankOf(a);
+          var rb = rankOf(b);
+          if ((ra >= 0) !== (rb >= 0)) return ra >= 0 ? -1 : 1;
+          if (ra >= 0 && ra !== rb) return ra - rb;
+          var ha = a.oculto === true ? 1 : 0;
+          var hb = b.oculto === true ? 1 : 0;
+          if (ha !== hb) return ha - hb;
+          var byName = String(a.nombre).localeCompare(String(b.nombre), "es");
+          if (byName) return byName;
+          var byGroup = String(a.grupo).localeCompare(String(b.grupo), "es");
+          if (byGroup) return byGroup;
+          return (a.order - b.order) || (a.groupOrder - b.groupOrder);
+        });
+        var gOther = document.createElement("optgroup");
+        gOther.label = "Otros grupos (invitados)";
+        others.forEach(function (r) {
+          addGuestOption(gOther, r);
+        });
+        sel.appendChild(gOther);
+      }
+      var hasGuestOpt =
+        !!row.grupo &&
+        othersAll.some(function (r) {
+          return r.nombre === row.nombre && r.grupo === row.grupo;
+        });
+      if (row.nombre && row.nuevo !== true && !inGroup && !hasGuestOpt) {
         var extra = document.createElement("option");
-        extra.value = row.nombre;
-        extra.textContent = row.nombre + " (no está en este grupo)";
+        if (row.grupo) {
+          extra.value = guestKey(row.nombre, row.grupo);
+          extra.textContent = row.nombre + " · " + row.grupo;
+        } else {
+          extra.value = row.nombre;
+          extra.textContent = row.nombre + " (no está en este grupo)";
+        }
         extra.selected = true;
         sel.appendChild(extra);
       }
-      sel.value = row.nombre || "";
+      var optNew = document.createElement("option");
+      optNew.value = "__nuevo__";
+      optNew.textContent = "➕ Nuevo corredor (no está en Corredores)…";
+      if (row.nuevo === true) optNew.selected = true;
+      sel.appendChild(optNew);
+      sel.value = row.nuevo === true ? "__nuevo__" : row.grupo ? guestKey(row.nombre, row.grupo) : row.nombre || "";
       thName.appendChild(sel);
+      if (row.nuevo === true) {
+        var newName = document.createElement("input");
+        newName.type = "text";
+        newName.className = "np-new-name";
+        newName.dataset.row = row.id;
+        newName.maxLength = 80;
+        newName.placeholder = "Nombre del corredor nuevo";
+        newName.setAttribute("autocomplete", "off");
+        newName.setAttribute("autocapitalize", "words");
+        newName.setAttribute("spellcheck", "false");
+        newName.setAttribute("aria-label", "Nombre del corredor nuevo de la fila " + (idx + 1));
+        newName.value = row.nombre || "";
+        thName.appendChild(newName);
+      }
 
       var meta = document.createElement("div");
       meta.className = "np-row-meta";
@@ -1188,6 +1375,21 @@
         papel.className = "np-papel";
         papel.textContent = papelText;
         meta.appendChild(papel);
+        hasMeta = true;
+      }
+      if (row.nuevo === true && String(row.nombre || "").trim()) {
+        var nuevoNote = document.createElement("span");
+        nuevoNote.className = "np-nuevo";
+        nuevoNote.textContent = "Nuevo · no está en Corredores";
+        meta.appendChild(nuevoNote);
+        hasMeta = true;
+      }
+      var guestText = guestMetaText(row);
+      if (guestText) {
+        var guestNote = document.createElement("span");
+        guestNote.className = "np-grupo";
+        guestNote.textContent = guestText;
+        meta.appendChild(guestNote);
         hasMeta = true;
       }
       if (row.duda || row.nota) {
@@ -1295,17 +1497,24 @@
     var markName = function (id) {
       var sel = tbody.querySelector('select.np-name[data-row="' + id + '"]');
       if (sel) sel.classList.add("np-invalid");
+      var newInput = tbody.querySelector('input.np-new-name[data-row="' + id + '"]');
+      if (newInput) newInput.classList.add("np-invalid");
     };
     errors.forEach(function (e) {
       if (!e) return;
       if (e.rowId && byId[e.rowId]) {
+        // Error local de una fila concreta: se marca solo esa fila (aunque haya otra
+        // persona con el mismo nombre en otro grupo).
         markRow(e.rowId);
         markName(e.rowId);
+        return;
       }
       if (!e.runner) return;
-      var runnerKey = String(e.runner).toLowerCase();
+      var runnerKey = String(e.runner).trim().toLowerCase();
+      var eGroup = e.grupo ? String(e.grupo).trim().toLowerCase() : "";
       np.rows.forEach(function (row) {
-        if (!row.nombre || row.nombre.toLowerCase() !== runnerKey) return;
+        if (!row.nombre || String(row.nombre).trim().toLowerCase() !== runnerKey) return;
+        if (eGroup && rowDestGroup(row).toLowerCase() !== eGroup) return;
         if (e.split) {
           var col = colForSplit(e.split, is5k);
           if (col >= 0 && col < np.cols) {
@@ -1321,8 +1530,10 @@
     (v.porCorredor || []).forEach(function (p) {
       var b = npPatternBadge(p && p.patron);
       if (!b) return;
+      var pGroup = p && p.grupo ? String(p.grupo).trim().toLowerCase() : "";
       np.rows.forEach(function (row) {
         if (row.nombre !== p.nombre) return;
+        if (pGroup && rowDestGroup(row).toLowerCase() !== pGroup) return;
         var el = tbody.querySelector('.np-badge[data-badge="' + row.id + '"]');
         if (!el) return;
         el.hidden = false;
@@ -1362,7 +1573,7 @@
     var meta = tr ? tr.querySelector(".np-row-meta") : null;
     if (!meta) return;
     var badge = meta.querySelector(".np-badge");
-    var old = meta.querySelectorAll(".np-papel, .np-duda");
+    var old = meta.querySelectorAll(".np-papel, .np-duda, .np-nuevo, .np-grupo");
     for (var i = 0; i < old.length; i++) old[i].remove();
     var hasMeta = false;
     var papelText = "";
@@ -1376,6 +1587,21 @@
       meta.insertBefore(papel, badge || null);
       hasMeta = true;
     }
+    if (row.nuevo === true && String(row.nombre || "").trim()) {
+      var nuevoNote = document.createElement("span");
+      nuevoNote.className = "np-nuevo";
+      nuevoNote.textContent = "Nuevo · no está en Corredores";
+      meta.insertBefore(nuevoNote, badge || null);
+      hasMeta = true;
+    }
+    var guestText = guestMetaText(row);
+    if (guestText) {
+      var guestNote = document.createElement("span");
+      guestNote.className = "np-grupo";
+      guestNote.textContent = guestText;
+      meta.insertBefore(guestNote, badge || null);
+      hasMeta = true;
+    }
     if (row.duda || row.nota) {
       var duda = document.createElement("span");
       duda.className = "np-duda";
@@ -1384,6 +1610,46 @@
       hasMeta = true;
     }
     refreshRowMeta(meta);
+  }
+
+  // Cambia una fila entre corredor de Corredores y corredor nuevo (sin reconstruir la
+  // rejilla, para no perder el foco ni lo escrito en los tiempos).
+  function refreshNuevaRowRunner(row) {
+    var tbody = $("np-tbody");
+    var tr = tbody ? tbody.querySelector('tr[data-row="' + row.id + '"]') : null;
+    if (!tr) return;
+    var sel = tr.querySelector("select.np-name");
+    if (sel) {
+      sel.value = row.nuevo === true ? "__nuevo__" : row.grupo ? guestKey(row.nombre, row.grupo) : row.nombre || "";
+      sel.classList.remove("np-invalid");
+    }
+    var old = tr.querySelector("input.np-new-name");
+    if (row.nuevo === true) {
+      if (!old) {
+        var holder = tr.querySelector("th.np-runner") || tr.querySelector(".np-runner");
+        var inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "np-new-name";
+        inp.dataset.row = row.id;
+        inp.maxLength = 80;
+        inp.placeholder = "Nombre del corredor nuevo";
+        inp.setAttribute("autocomplete", "off");
+        inp.setAttribute("autocapitalize", "words");
+        inp.setAttribute("spellcheck", "false");
+        inp.setAttribute("aria-label", "Nombre del corredor nuevo");
+        inp.value = row.nombre || "";
+        if (holder) {
+          var meta = holder.querySelector(".np-row-meta");
+          holder.insertBefore(inp, meta || null);
+        }
+      } else {
+        old.classList.remove("np-invalid");
+        if (old.value !== (row.nombre || "")) old.value = row.nombre || "";
+      }
+    } else if (old) {
+      old.remove();
+    }
+    renderNuevaRowMeta(row);
   }
 
   function onNuevaChanged(opts) {
@@ -1446,7 +1712,7 @@
       if (!out.ok || !data || data.ok === false) {
         var msg = (data && typeof data.error === "string" && data.error) || "No se pudieron comprobar los tiempos (HTTP " + out.status + ").";
         if (out.status === 404) {
-          msg = "El Worker todavía no ofrece la validación de la nueva prueba. Sube la versión 6 de rmr-club-ia.js a Cloudflare.";
+          msg = "El Worker todavía no ofrece la validación de la nueva prueba. Sube la versión 8 de rmr-club-ia.js a Cloudflare.";
         }
         throw new Error(msg);
       }
@@ -1544,11 +1810,12 @@
     var s = np.success;
     var req = np.successRequest || {};
     var d = s.destino || {};
+    var gruposDest = Array.isArray(d.grupos) && d.grupos.length ? d.grupos.slice() : [d.grupo || req.group || ""];
     var destParts = [
       d.temporada || req.season || "",
       "Trimestre " + (d.trimestre || req.quarter || ""),
       d.mes || req.month || "",
-      d.grupo || req.group || "",
+      gruposDest.join(" / "),
       d.prueba || req.event || "",
     ];
     var guardadas = Number.isFinite(Number(s.guardadas)) ? Number(s.guardadas) : Array.isArray(s.filas) ? s.filas.length : 0;
@@ -1768,25 +2035,62 @@
     var busy = !data || np.loading || np.reading || np.saving;
     var hasGrid = !!(data && group && event && np.rows.length && !np.success);
     var runners = groupRunnersFor(group);
+    var others = rosterOthersFor(group);
+    var groupKey = String(group || "").trim().toLowerCase();
     var used = {};
     np.rows.forEach(function (r) {
-      if (r.nombre) used[r.nombre.toLowerCase()] = true;
+      if (r.nuevo === true || !r.nombre) return;
+      var rg = r.grupo ? String(r.grupo).trim().toLowerCase() : groupKey;
+      used[rg + "|" + String(r.nombre).trim().toLowerCase()] = true;
     });
     sel.innerHTML = "";
     var ph = document.createElement("option");
     ph.value = "";
-    ph.textContent = runners.length ? "Elige corredor…" : "No hay corredores en este grupo";
+    ph.textContent = runners.length ? "Elige corredor…" : "Añade un corredor…";
     sel.appendChild(ph);
-    runners.forEach(function (r) {
+    var addReal = function (parent, r, label, value, usedKey) {
       var opt = document.createElement("option");
-      opt.value = r.nombre;
-      var taken = !!used[r.nombre.toLowerCase()];
-      opt.textContent = r.nombre + (r.oculto === true ? " (oculto)" : "") + (taken ? " · ya añadido" : "");
+      opt.value = value;
+      var taken = !!used[usedKey];
+      opt.textContent = label + (r.oculto === true ? " (oculto)" : "") + (taken ? " · ya añadido" : "");
       if (taken) opt.disabled = true;
-      sel.appendChild(opt);
+      parent.appendChild(opt);
+    };
+    runners.forEach(function (r) {
+      addReal(sel, r, r.nombre, r.nombre, groupKey + "|" + String(r.nombre).trim().toLowerCase());
     });
+    if (others.length) {
+      var gOther = document.createElement("optgroup");
+      gOther.label = "Otros grupos (invitados)";
+      others
+        .slice()
+        .sort(function (a, b) {
+          var ha = a.oculto === true ? 1 : 0;
+          var hb = b.oculto === true ? 1 : 0;
+          if (ha !== hb) return ha - hb;
+          var byName = String(a.nombre).localeCompare(String(b.nombre), "es");
+          if (byName) return byName;
+          var byGroup = String(a.grupo).localeCompare(String(b.grupo), "es");
+          if (byGroup) return byGroup;
+          return (a.order - b.order) || (a.groupOrder - b.groupOrder);
+        })
+        .forEach(function (r) {
+          addReal(
+            gOther,
+            r,
+            r.nombre + " · " + r.grupo,
+            guestKey(r.nombre, r.grupo),
+            String(r.grupo).trim().toLowerCase() + "|" + String(r.nombre).trim().toLowerCase()
+          );
+        });
+      sel.appendChild(gOther);
+    }
+    var optNew = document.createElement("option");
+    optNew.value = "__nuevo__";
+    optNew.textContent = "➕ Nuevo corredor (no está en Corredores)…";
+    sel.appendChild(optNew);
     sel.value = "";
-    sel.disabled = busy || !hasGrid || !runners.length;
+    sel.disabled = busy || !hasGrid;
     var btn = $("np-add-series");
     var is5k = currentNuevaIs5k();
     var maxSeries = Number(data && data.maxSeries) > 0 ? Number(data.maxSeries) : 6;
@@ -1865,7 +2169,7 @@
       var sel = $(selectIds[i]);
       sel.disabled = !has || sel.options.length === 0;
     }
-    var controls = $("np-tbody").querySelectorAll("input.np-input, select.np-name, button.np-row-del");
+    var controls = $("np-tbody").querySelectorAll("input.np-input, input.np-new-name, select.np-name, button.np-row-del");
     for (var j = 0; j < controls.length; j++) controls[j].disabled = busy || !data;
     $("np-clear").disabled = busy || !data || (!np.photo && !np.rows.length);
     $("np-again").disabled = false;
@@ -2006,7 +2310,7 @@
             : "No se pudieron cargar las listas oficiales (HTTP " + res.status + ").";
         if (res.status === 404) {
           detail =
-            "El Worker todavía no ofrece la pestaña «Nueva prueba». Sube la versión 6 de rmr-club-ia.js a Cloudflare y pulsa «Reintentar».";
+            "El Worker todavía no ofrece la pestaña «Nueva prueba». Sube la versión 8 de rmr-club-ia.js a Cloudflare y pulsa «Reintentar».";
         }
         throw new Error(detail);
       }
@@ -2112,7 +2416,19 @@
 
     $("np-tbody").addEventListener("input", function (event) {
       var target = event.target;
-      if (!target || !target.classList || !target.classList.contains("np-input")) return;
+      if (!target || !target.classList) return;
+      if (target.classList.contains("np-new-name")) {
+        var nrow = findNuevaRow(target.dataset.row);
+        if (!nrow) return;
+        nrow.nuevo = true;
+        nrow.grupo = "";
+        nrow.nombre = target.value;
+        target.classList.remove("np-invalid");
+        renderNuevaRowMeta(nrow);
+        onNuevaChanged();
+        return;
+      }
+      if (!target.classList.contains("np-input")) return;
       var row = findNuevaRow(target.dataset.row);
       if (!row) return;
       var col = Number(target.dataset.col);
@@ -2122,11 +2438,50 @@
     });
     $("np-tbody").addEventListener("change", function (event) {
       var target = event.target;
-      if (!target || !target.classList || !target.classList.contains("np-name")) return;
+      if (!target || !target.classList) return;
+      if (target.classList.contains("np-new-name")) {
+        var nrow = findNuevaRow(target.dataset.row);
+        if (!nrow) return;
+        nrow.nuevo = true;
+        nrow.grupo = "";
+        nrow.nombre = target.value;
+        renderNuevaRowMeta(nrow);
+        onNuevaChanged({ immediate: true });
+        return;
+      }
+      if (!target.classList.contains("np-name")) return;
       var row = findNuevaRow(target.dataset.row);
       if (!row) return;
-      row.nombre = target.value || "";
-      renderNuevaRowMeta(row);
+      var value = target.value || "";
+      if (value === "__nuevo__") {
+        if (row.nuevo !== true) {
+          // Al pasar a «Nuevo corredor» se propone lo que había en el papel (si lo hay).
+          var prefill = String(row.nombrePapel || "").replace(/\s+/g, " ").trim();
+          row.nombre = prefill;
+        }
+        row.nuevo = true;
+        row.grupo = "";
+        refreshNuevaRowRunner(row);
+        onNuevaChanged({ immediate: true });
+        var newInput = $("np-tbody").querySelector('input.np-new-name[data-row="' + row.id + '"]');
+        if (newInput) {
+          try {
+            newInput.focus();
+            newInput.select();
+          } catch (e) {}
+        }
+        return;
+      }
+      var guest = parseGuestKey(value);
+      row.nuevo = false;
+      if (guest) {
+        row.nombre = guest.nombre;
+        row.grupo = guest.grupo;
+      } else {
+        row.nombre = value;
+        row.grupo = "";
+      }
+      refreshNuevaRowRunner(row);
       onNuevaChanged();
     });
     $("np-tbody").addEventListener("click", function (event) {
@@ -2177,24 +2532,49 @@
       var name = this.value;
       this.value = "";
       if (!name || !np.data || np.reading || np.saving) return;
-      var runners = groupRunnersFor($("np-group").value);
-      var found = false;
-      for (var i = 0; i < runners.length; i++) {
-        if (runners[i].nombre === name) {
-          found = true;
-          break;
+      var row;
+      if (name === "__nuevo__") {
+        row = newNuevaRow({ nombre: "", nuevo: true, series: [] });
+      } else {
+        var guest = parseGuestKey(name);
+        if (guest) {
+          if (
+            np.rows.some(function (r) {
+              return r.nuevo !== true && r.nombre === guest.nombre && r.grupo === guest.grupo;
+            })
+          )
+            return;
+          row = newNuevaRow({ nombre: guest.nombre, grupo: guest.grupo, series: [] });
+        } else {
+          var groupNow = $("np-group").value;
+          var runner = null;
+          var groupList = groupRunnersFor(groupNow);
+          for (var gi = 0; gi < groupList.length; gi++) {
+            if (groupList[gi].nombre === name) {
+              runner = groupList[gi];
+              break;
+            }
+          }
+          if (!runner) runner = rosterRunnerByName(name);
+          if (!runner) return;
+          if (
+            np.rows.some(function (r) {
+              return r.nuevo !== true && r.nombre === name && !r.grupo;
+            })
+          )
+            return;
+          row = newNuevaRow({ nombre: name, series: [] });
         }
       }
-      if (!found) return;
-      if (np.rows.some(function (r) { return r.nombre === name; })) return;
-      var row = newNuevaRow({ nombre: name, series: [] });
       np.rows.push(row);
       rebuildNuevaGrid();
-      onNuevaChanged();
-      var first = $("np-tbody").querySelector('input.np-input[data-row="' + row.id + '"][data-col="0"]');
-      if (first) {
+      onNuevaChanged({ immediate: true });
+      var focusSel =
+        row.nuevo === true ? 'input.np-new-name[data-row="' + row.id + '"]' : 'input.np-input[data-row="' + row.id + '"][data-col="0"]';
+      var focusEl = $("np-tbody").querySelector(focusSel);
+      if (focusEl) {
         try {
-          first.focus();
+          focusEl.focus();
         } catch (e) {}
       }
     });

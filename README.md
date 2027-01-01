@@ -13,8 +13,13 @@ Los datos ya no salen de Firestore: los sirve un Cloudflare Worker que lee la ho
   favoritos). Pide la clave de entrenador (`TRAINER_KEY`, un secreto del Worker) y tiene tres pestañas:
   **Test del club** (crónica para WhatsApp e informe del test), **Por grupo** y **Nueva prueba** (hacer la
   foto de la hoja manuscrita, que la IA lea nombres y tiempos, revisarlos en una rejilla que se valida sola y,
-  si está configurado, guardarlos directamente en `Resultados`; si no, copiar las filas TSV).
-- Worker de IA: `cloudflare-worker/rmr-club-ia.js` (Worker `rmr-club-ia`, versión 6), con los secretos
+  si está configurado, guardarlos directamente en `Resultados`; si no, copiar las filas TSV). En la rejilla se
+  pueden elegir también corredores de otros grupos como invitados («Otros grupos (invitados)», una opción por
+  nombre y grupo) y escribir corredores nuevos que aún no están en `Corredores` («Nuevo corredor»). Los invitados
+  se guardan en SU grupo (el que tienen en `Corredores`), no en el grupo de la prueba, y si figuran como ocultos
+  en `Corredores` siguen ocultos en la web pública; los corredores nuevos se guardan en el grupo de la prueba.
+  Todo se avisa antes de guardar.
+- Worker de IA: `cloudflare-worker/rmr-club-ia.js` (Worker `rmr-club-ia`, versión 8), con los secretos
   `GEMINI_API_KEY` y `TRAINER_KEY` en Cloudflare (Variables and Secrets). La pestaña Nueva prueba usa
   `GET /api/entrenador/nueva-prueba`, `POST /api/entrenador/validar-prueba`,
   `POST /api/entrenador/leer-papel` (Gemini con visión: lee la foto) y

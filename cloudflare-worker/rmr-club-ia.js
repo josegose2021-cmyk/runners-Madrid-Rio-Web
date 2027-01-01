@@ -1,7 +1,25 @@
-// Worker de análisis con IA para la web del club Runners Madrid Río (v6).
+// Worker de análisis con IA para la web del club Runners Madrid Río (v8).
+//
+// Novedades v8:
+//   - «Nueva prueba»: un corredor de otro grupo (invitado) se guarda en SU grupo
+//     (el de la pestaña Corredores), no en el grupo de la prueba. La fila lleva
+//     rows[].grupo con su grupo oficial; se valida contra ese grupo y, si en
+//     Corredores figura como oculto, sigue oculto en la web pública (no se avisa
+//     de que aparecerá). Cada Nombre+Grupo es una ficha distinta: si hay varias
+//     personas con el mismo nombre, se elige la pareja nombre+grupo correcta.
+//   - rows[].nuevo=true: solo se toma como corredor ya existente si coincide con
+//     la plantilla del grupo elegido; si el nombre existe solo en otro grupo, se
+//     guarda como corredor nuevo en el grupo de la prueba y se avisa de que ya
+//     existe en otro grupo (puede ser otra persona con el mismo nombre).
 //
 // Cloudflare Worker sin dependencias: se puede pegar tal cual en el editor del
 // dashboard de Cloudflare (Workers & Pages > rmr-club-ia > Edit code).
+//
+// Novedades v7:
+//   - Pestaña «Nueva prueba»: además de los corredores del grupo elegido, se pueden
+//     elegir corredores de otros grupos y escribir corredores nuevos que aún no están
+//     en la pestaña Corredores (rows[].nuevo = true). La lectura de la foto sigue sin
+//     asignarlos automáticamente: quedan para elegirlos en la lista de cada fila.
 //
 // Novedades v6:
 //   - Pestaña «Nueva prueba» pensada para ir «de la foto del papel a la hoja»:
@@ -82,6 +100,7 @@
 //   GET  /api/entrenador/verificar  (cabecera X-Trainer-Key) -> {ok:true}
 //   GET  /api/entrenador/nueva-prueba   (entrenador) listas oficiales (Pruebas, Grupos) y plantilla
 //   POST /api/entrenador/validar-prueba (entrenador, sin Gemini) valida tiempos -> filas TSV
+//        (rows[].nuevo=true corredor nuevo; rows[].grupo=<oficial> invitado que se guarda en su grupo)
 //   POST /api/entrenador/leer-papel     (entrenador, Gemini con visión) foto -> corredores y tiempos
 //   POST /api/entrenador/guardar-prueba (entrenador, sin Gemini) valida y guarda en Resultados
 //   POST /api/corredor              {runner, group}              -> análisis individual (público)
@@ -166,14 +185,14 @@ export default {
           return json({
             ok: true,
             service: "rmr-club-ia",
-            version: 6,
+            version: 8,
             descripcion: "Análisis con IA de Runners Madrid Río (datos de Google Sheets + Gemini)",
             endpoints: {
               health: "GET /api/health",
               opciones: "GET /api/opciones",
               entrenador: "GET /api/entrenador/verificar (cabecera X-Trainer-Key)",
               nuevaPrueba: "GET /api/entrenador/nueva-prueba (solo entrenador; cabecera X-Trainer-Key)",
-              validarPrueba: "POST /api/entrenador/validar-prueba {season, quarter, month, group, event, rows} (solo entrenador; no usa Gemini)",
+              validarPrueba: "POST /api/entrenador/validar-prueba {season, quarter, month, group, event, rows} (solo entrenador; no usa Gemini; rows[].nuevo=true para corredor nuevo; rows[].grupo=<grupo oficial> para invitados que se guardan en su grupo)",
               leerPapel: "POST /api/entrenador/leer-papel {group, event, image} (solo entrenador; Gemini lee la foto del papel)",
               guardarPrueba: "POST /api/entrenador/guardar-prueba {season, quarter, month, group, event, rows} (solo entrenador; valida y guarda en Resultados)",
               corredor: "POST /api/corredor {runner, group} (público; para la ficha del corredor)",
@@ -783,8 +802,8 @@ function validateNewTest(data, body) {
 
   const errors = [];
   const warnings = [];
-  const addError = (mensaje, runner = "", split = "") => errors.push({ mensaje, runner, split });
-  const addWarning = (mensaje, runner = "", split = "") => warnings.push({ mensaje, runner, split });
+  const addError = (mensaje, runner = "", split = "", grupo = "") => errors.push({ mensaje, runner, split, grupo });
+  const addWarning = (mensaje, runner = "", split = "", grupo = "") => warnings.push({ mensaje, runner, split, grupo });
 
   // Temporada
   if (!/^\d{4}\/\d{4}$/.test(season)) addError("La temporada debe tener el formato 2026/2027.");
@@ -803,16 +822,24 @@ function validateNewTest(data, body) {
   if (!monthName) addError(`Mes no válido: «${monthInput}».`);
   const monthOut = capitalizeMonth(monthName || monthInput);
 
-  // Grupo oficial (pestaña Grupos)
+  // Grupo oficial (pestaña Grupos). El grupo elegido es el de la prueba; cada fila
+  // puede guardarse en otro grupo oficial (invitado que se asigna a su grupo).
   const groups = officialGroups(data);
-  const groupEntry =
-    groups.find((g) => clean(g.nombre).toLowerCase() === groupInput.toLowerCase()) ||
-    groups.find((g) => clean(g.titulo || groupTitle(g.nombre)).toLowerCase() === groupInput.toLowerCase());
+  const findGroupEntry = (raw) => {
+    const t = clean(raw).toLowerCase();
+    if (!t) return null;
+    return (
+      groups.find((g) => clean(g.nombre).toLowerCase() === t) ||
+      groups.find((g) => clean(g.titulo || groupTitle(g.nombre)).toLowerCase() === t)
+    );
+  };
+  const groupEntry = findGroupEntry(groupInput);
   const groupOut = groupEntry ? groupEntry.nombre : groupInput;
+  const groupKey = clean(groupOut).toLowerCase();
   if (!groupEntry) addError(`El grupo «${groupInput}» no está en la pestaña Grupos.`);
   const rosterAll = data.fullRoster || [];
   const groupRunners = rosterAll
-    .filter((r) => (r.grupos || []).some((g) => clean(g).toLowerCase() === clean(groupOut).toLowerCase()))
+    .filter((r) => (r.grupos || []).some((g) => clean(g).toLowerCase() === groupKey))
     .map((r) => r.nombre);
   if (groupEntry && !groupRunners.length) {
     addWarning(`No hay corredores en la plantilla (pestaña Corredores) para ${groupOut}.`);
@@ -842,16 +869,50 @@ function validateNewTest(data, body) {
     }
   }
 
+  // Índices de Corredores: por nombre, por persona (sin tildes) y por pareja nombre+grupo.
+  // Cada Nombre+Grupo es una ficha/persona distinta: puede haber varias personas con el mismo nombre.
   const rosterByName = new Map();
+  const rosterByPerson = new Map();
+  const rosterByGroup = new Map();
+  const groupRosterByLower = new Map();
+  const groupRosterByPerson = new Map();
+  let pairOrder = 0;
   rosterAll.forEach((r, idx) => {
-    const k = clean(r.nombre).toLowerCase();
-    if (!rosterByName.has(k)) rosterByName.set(k, { runner: r.nombre, order: idx, grupos: r.grupos || [] });
+    const nombre = clean(r.nombre);
+    if (!nombre) return;
+    const grupos = (r.grupos || []).map(clean).filter(Boolean);
+    const info = {
+      runner: nombre,
+      order: idx,
+      grupos,
+      gruposTitulo: (r.gruposTitulo || grupos.map((g) => groupTitle(g))).slice(),
+      oculto: r.oculto === true,
+    };
+    const k = nombre.toLowerCase();
+    if (!rosterByName.has(k)) rosterByName.set(k, info);
+    const pk = personKey(nombre);
+    if (pk && !rosterByPerson.has(pk)) rosterByPerson.set(pk, info);
+    grupos.forEach((g) => {
+      const gk = clean(g).toLowerCase();
+      const pairKey = `${gk}|${k}`;
+      if (!rosterByGroup.has(pairKey)) rosterByGroup.set(pairKey, { ...info, grupo: g, order: pairOrder++ });
+      if (gk === groupKey) {
+        if (!groupRosterByLower.has(k)) groupRosterByLower.set(k, info);
+        if (pk && !groupRosterByPerson.has(pk)) groupRosterByPerson.set(pk, info);
+      }
+    });
   });
+  const inSelectedGroup = (info) => (info.grupos || []).some((g) => clean(g).toLowerCase() === groupKey);
   const groupOrder = new Map(groupRunners.map((n, i) => [n.toLowerCase(), i]));
   const seenSubmit = new Set();
   const valid = [];
   const declaredByRunner = new Map();
-  const groupKey = clean(groupOut).toLowerCase();
+  // Corredores nuevos (no están en Corredores): solo si la fila trae nuevo: true.
+  // Se canoniza por la primera forma escrita (sin distinguir mayúsculas).
+  const newRunners = new Map();
+  const warnedGuests = new Set();
+  const warnedNew = new Set();
+  const NEW_RUNNER_NAME_RE = /^[\p{L}\p{M}]+(?:[ .'’\-][\p{L}\p{M}]+)*\.?$/u;
 
   rows.forEach((row, index) => {
     const rawRunner = clean(row && row.runner);
@@ -875,16 +936,161 @@ function validateNewTest(data, body) {
       addError(`Fila ${line}: algún valor es demasiado largo.`);
       return;
     }
-    const rInfo = rosterByName.get(rawRunner.toLowerCase());
-    const runnerOut = rInfo ? rInfo.runner : rawRunner;
-    if (!rInfo) {
-      addError(`«${rawRunner}» no está en la pestaña Corredores (revisa el nombre o los apodos).`, rawRunner, rawSplit);
-      return;
+    const rawLower = rawRunner.toLowerCase();
+    const wantsNew = row && row.nuevo === true;
+    const rawGroup = clean(row && row.grupo);
+    let rInfo = null;
+    let runnerOut = rawRunner;
+    let isNew = false;
+    let destOut = groupOut;
+    let destKey = groupKey;
+
+    if (wantsNew) {
+      // Si coincide (sin mayúsculas ni tildes) con alguien de la plantilla del grupo
+      // elegido, es ese corredor oficial. Si solo existe en otro grupo, puede ser
+      // otra persona con el mismo nombre: se guarda como nuevo en el grupo de la prueba.
+      const existingInGroup = groupRosterByLower.get(rawLower) || groupRosterByPerson.get(personKey(rawRunner));
+      if (existingInGroup) {
+        rInfo = existingInGroup;
+        runnerOut = existingInGroup.runner;
+      } else {
+        const newName = clean(rawRunner);
+        if (newName.length < 2 || newName.length > 80) {
+          addError(`Fila ${line}: el nombre del corredor nuevo debe tener entre 2 y 80 caracteres.`, rawRunner, rawSplit, groupOut);
+          return;
+        }
+        if (!NEW_RUNNER_NAME_RE.test(newName)) {
+          addError(
+            `Nombre de corredor nuevo no válido: «${newName}». Usa solo letras, espacios, guiones o apóstrofos (sin números ni símbolos).`,
+            rawRunner,
+            rawSplit,
+            groupOut,
+          );
+          return;
+        }
+        const nk = newName.toLowerCase();
+        let known = newRunners.get(nk);
+        if (!known) {
+          known = { runner: newName, order: newRunners.size };
+          newRunners.set(nk, known);
+        }
+        runnerOut = known.runner;
+        isNew = true;
+        if (!warnedNew.has(nk)) {
+          warnedNew.add(nk);
+          const other = rosterByPerson.get(personKey(newName)) || rosterByName.get(nk);
+          if (other) {
+            const where = other.gruposTitulo.length ? other.gruposTitulo.join(", ") : "otro grupo";
+            addWarning(
+              `«${runnerOut}» no está en ${groupOut} según Corredores: se guardará como corredor nuevo en Resultados (${groupOut}). Añádelo a Corredores para que cuente en la plantilla y en la asistencia.`,
+              runnerOut,
+              "",
+              groupOut,
+            );
+            addWarning(
+              `Ya existe «${other.runner}» en Corredores en otro grupo (${where}): si es la misma persona, elígela en «Otros grupos (invitados)» para guardarla en su grupo; si es otra persona con el mismo nombre, se guardará como nueva en ${groupOut}.`,
+              runnerOut,
+              "",
+              groupOut,
+            );
+          } else {
+            addWarning(
+              `«${runnerOut}» no está en la pestaña Corredores: se guardará como corredor nuevo en Resultados (${groupOut}). Añádelo a Corredores para que cuente en la plantilla y en la asistencia.`,
+              runnerOut,
+              "",
+              groupOut,
+            );
+          }
+        }
+      }
+    } else if (rawGroup) {
+      // Fila con grupo destino explícito (invitado de otro grupo que se guarda en su grupo).
+      const gEntry = findGroupEntry(rawGroup);
+      if (!gEntry) {
+        addError(`El grupo «${rawGroup}» no está en la pestaña Grupos.`, rawRunner, rawSplit);
+        return;
+      }
+      const dOut = gEntry.nombre;
+      const dKey = clean(dOut).toLowerCase();
+      const hit = rosterByGroup.get(`${dKey}|${rawLower}`);
+      if (!hit) {
+        const any = rosterByName.get(rawLower);
+        if (any) {
+          const where = any.gruposTitulo.length ? any.gruposTitulo.join(", ") : "otro grupo";
+          addError(`«${any.runner}» no está en ${dOut} según Corredores (está en ${where}).`, rawRunner, rawSplit, dOut);
+        } else {
+          addError(`«${rawRunner}» no está en la pestaña Corredores (revisa el nombre o los apodos).`, rawRunner, rawSplit);
+        }
+        return;
+      }
+      rInfo = hit;
+      runnerOut = hit.runner;
+      destOut = dOut;
+      destKey = dKey;
+    } else {
+      const inGroupHit = groupRosterByLower.get(rawLower);
+      if (inGroupHit) {
+        rInfo = inGroupHit;
+        runnerOut = inGroupHit.runner;
+      } else {
+        const any = rosterByName.get(rawLower);
+        if (any) {
+          if ((any.grupos || []).length === 1) {
+            const gEntry = findGroupEntry(any.grupos[0]);
+            if (!gEntry) {
+              addError(`El grupo «${any.grupos[0]}» de Corredores no está en la pestaña Grupos.`, rawRunner, rawSplit);
+              return;
+            }
+            rInfo = any;
+            runnerOut = any.runner;
+            destOut = gEntry.nombre;
+            destKey = clean(destOut).toLowerCase();
+          } else {
+            const where = any.gruposTitulo.length ? any.gruposTitulo.join(", ") : "varios grupos";
+            addError(
+              `«${any.runner}» está en varios grupos en Corredores (${where}): indica en «grupo» en cuál se guarda esta fila.`,
+              rawRunner,
+              rawSplit,
+              groupOut,
+            );
+            return;
+          }
+        }
+      }
+      if (!rInfo) {
+        addError(`«${rawRunner}» no está en la pestaña Corredores (revisa el nombre o los apodos).`, rawRunner, rawSplit);
+        return;
+      }
     }
-    if (groupEntry && !rInfo.grupos.some((g) => clean(g).toLowerCase() === groupKey)) {
-      addError(`«${rawRunner}» no está en ${groupOut} según la pestaña Corredores.`, rawRunner, rawSplit);
-      return;
+
+    // Invitado de otro grupo: se guarda en SU grupo (el de Corredores), no en el de la prueba.
+    // Así su ficha y su ocultación (si es oculto) siguen siendo las suyas.
+    if (!isNew && destKey !== groupKey) {
+      const wk = `${destKey}|${runnerOut.toLowerCase()}`;
+      if (!warnedGuests.has(wk)) {
+        warnedGuests.add(wk);
+        const where = rInfo.gruposTitulo.length ? rInfo.gruposTitulo.join(", ") : "otro grupo";
+        if (inSelectedGroup(rInfo)) {
+          addWarning(`«${runnerOut}» se guardará en su grupo, ${destOut}, no en ${groupOut}.`, runnerOut, "", destOut);
+        } else {
+          addWarning(
+            `«${runnerOut}» no está en ${groupOut} según Corredores (está en ${where}): se guardará en su grupo, ${destOut}.`,
+            runnerOut,
+            "",
+            destOut,
+          );
+        }
+        if (rInfo.oculto) {
+          addWarning(
+            `«${runnerOut}» figura como oculto en Corredores: se guardará en su grupo, ${destOut}, y seguirá oculto en la web pública.`,
+            runnerOut,
+            "",
+            destOut,
+          );
+        }
+      }
     }
+
     const splitCanon = canonicalSplit(rawSplit);
     const seriesNumber = /^Serie ([1-9]\d*)$/.test(splitCanon) ? Number(splitCanon.slice(6)) : 0;
     const splitOk = is5k ? splitCanon === "2.5K" || splitCanon === "5K" : seriesNumber >= 1 && seriesNumber <= SERIES_MAX;
@@ -895,29 +1101,31 @@ function validateNewTest(data, body) {
           : `Serie «${rawSplit}» no válida (usa Serie 1 … Serie ${SERIES_MAX}).`,
         runnerOut,
         rawSplit,
+        destOut,
       );
       return;
     }
 
     // La serie/parcial existe aunque el tiempo falle: sirve para comprobar huecos.
     const rKey = runnerOut.toLowerCase();
-    if (!declaredByRunner.has(rKey)) declaredByRunner.set(rKey, { runner: runnerOut, splits: new Map() });
-    declaredByRunner.get(rKey).splits.set(splitCanon, rawTime);
+    const idKey = `${destKey}|${rKey}`;
+    if (!declaredByRunner.has(idKey)) declaredByRunner.set(idKey, { runner: runnerOut, grupo: destOut, splits: new Map() });
+    declaredByRunner.get(idKey).splits.set(splitCanon, rawTime);
 
-    const submitKey = `${rKey}|${splitCanon}`;
+    const submitKey = `${idKey}|${splitCanon}`;
     if (seenSubmit.has(submitKey)) {
-      addError(`Fila repetida en el formulario: ${runnerOut} · ${splitCanon}.`, runnerOut, splitCanon);
+      addError(`Fila repetida en el formulario: ${runnerOut} · ${splitCanon}.`, runnerOut, splitCanon, destOut);
       return;
     }
     seenSubmit.add(submitKey);
 
     const parsed = parseFlexibleTime(rawTime);
     if (parsed.problem === "formato") {
-      addError(`${runnerOut} · ${splitCanon}: tiempo «${rawTime}» no válido (usa m:ss, por ejemplo 4:26).`, runnerOut, splitCanon);
+      addError(`${runnerOut} · ${splitCanon}: tiempo «${rawTime}» no válido (usa m:ss, por ejemplo 4:26).`, runnerOut, splitCanon, destOut);
       return;
     }
     if (parsed.problem === "segundos") {
-      addError(`${runnerOut} · ${splitCanon}: los segundos de «${rawTime}» deben estar entre 00 y 59.`, runnerOut, splitCanon);
+      addError(`${runnerOut} · ${splitCanon}: los segundos de «${rawTime}» deben estar entre 00 y 59.`, runnerOut, splitCanon, destOut);
       return;
     }
     const range = is5k ? (splitCanon === "2.5K" ? HALF_5K_TIME_RANGE : FULL_5K_TIME_RANGE) : SERIES_TIME_RANGE;
@@ -926,25 +1134,37 @@ function validateNewTest(data, body) {
         `${runnerOut} · ${splitCanon}: ${fmtSheetTime(parsed.seconds)} está fuera de un rango plausible (entre ${range.label}).`,
         runnerOut,
         splitCanon,
+        destOut,
       );
       return;
     }
 
-    const existingKey = resultKeyOf(season, quarterOut, monthOut, groupOut, runnerOut, eventOut, splitCanon);
+    const existingKey = resultKeyOf(season, quarterOut, monthOut, destOut, runnerOut, eventOut, splitCanon);
     if (data.existingResults && data.existingResults.has(existingKey)) {
       addError(
         `Ya existe en Resultados: ${runnerOut} · ${splitCanon} (${data.existingResults.get(existingKey)}). No se puede duplicar.`,
         runnerOut,
         splitCanon,
+        destOut,
       );
       return;
     }
 
     // Si hay un error global (grupo/prueba/trimestre/mes/temporada), no se generan filas.
     if (!groupEntry || !eventEntry || !quarterNorm || !monthName || !/^\d{4}\/\d{4}$/.test(season)) return;
+    // Orden: primero la plantilla del grupo, después invitados (orden de Corredores)
+    // y al final los corredores nuevos (orden en que se escribieron).
+    const runnerOrder =
+      destKey === groupKey && groupOrder.has(rKey)
+        ? groupOrder.get(rKey)
+        : rInfo
+          ? 50000 + (rosterByGroup.has(`${destKey}|${rKey}`) ? rosterByGroup.get(`${destKey}|${rKey}`).order : rInfo.order)
+          : 100000 + newRunners.get(rKey).order;
     valid.push({
       runner: runnerOut,
-      order: groupOrder.has(rKey) ? groupOrder.get(rKey) : 10000 + rInfo.order,
+      grupo: destOut,
+      idKey,
+      order: runnerOrder,
       split: splitCanon,
       splitIdx: is5k ? (splitCanon === "2.5K" ? 0 : 1) : seriesNumber - 1,
       seconds: parsed.seconds,
@@ -956,7 +1176,12 @@ function validateNewTest(data, body) {
   for (const info of declaredByRunner.values()) {
     if (is5k) {
       if (!info.splits.has("5K")) {
-        addError(`${info.runner}: falta el parcial de 5K (un Test 5K necesita el 5K; el 2.5K solo es opcional si no se tomó).`, info.runner);
+        addError(
+          `${info.runner}: falta el parcial de 5K (un Test 5K necesita el 5K; el 2.5K solo es opcional si no se tomó).`,
+          info.runner,
+          "",
+          info.grupo,
+        );
       }
       continue;
     }
@@ -969,35 +1194,45 @@ function validateNewTest(data, body) {
       addError(
         `${info.runner}: faltan series por rellenar (${missing.map((n) => `Serie ${n}`).join(", ")}). No puede haber huecos.`,
         info.runner,
+        "",
+        info.grupo,
       );
     } else if (numbers.length < 2) {
-      addError(`${info.runner}: solo hay una serie; un test de series necesita al menos 2 series.`, info.runner);
+      addError(`${info.runner}: solo hay una serie; un test de series necesita al menos 2 series.`, info.runner, "", info.grupo);
     }
   }
 
   if (!rows.length) addWarning("No hay tiempos para validar.");
 
   valid.sort((a, b) => a.order - b.order || a.splitIdx - b.splitIdx);
-  const filas = valid.map((v) => [season, quarterOut, monthOut, groupOut, v.runner, eventOut, v.split, v.time]);
+  const filas = valid.map((v) => [season, quarterOut, monthOut, v.grupo, v.runner, eventOut, v.split, v.time]);
   const valida = errors.length === 0 && filas.length > 0;
   const tsv = valida ? filas.map((f) => f.join("\t")).join("\n") : "";
 
-  const validByRunner = new Map();
+  const validById = new Map();
   for (const v of valid) {
-    if (!validByRunner.has(v.runner)) validByRunner.set(v.runner, []);
-    validByRunner.get(v.runner).push({ split: v.split, seconds: v.seconds, time: v.time });
+    const key = `${clean(v.grupo).toLowerCase()}|${v.runner.toLowerCase()}`;
+    if (!validById.has(key)) validById.set(key, { nombre: v.runner, grupo: v.grupo, list: [] });
+    validById.get(key).list.push({ split: v.split, seconds: v.seconds, time: v.time });
   }
-  const porCorredor = [...validByRunner.entries()].map(([nombre, list]) => {
-    const sorted = list.slice().sort((a, b) => splitOrder(a.split) - splitOrder(b.split));
+  const porCorredor = [...validById.values()].map((entry) => {
+    const sorted = entry.list.slice().sort((a, b) => splitOrder(a.split) - splitOrder(b.split));
     return {
-      nombre,
+      nombre: entry.nombre,
+      grupo: entry.grupo,
       series: sorted.map((s) => ({ serie: s.split, tiempo: s.time })),
       patron: is5k ? null : seriesPatternOf(sorted),
     };
   });
   const patrones = is5k ? null : summarizeSeriesPatterns(porCorredor.map((p) => ({ seriesPattern: p.patron })));
-  const present = new Set(valid.map((v) => v.runner.toLowerCase()));
-  const sinTiempos = groupRunners.filter((n) => !present.has(n.toLowerCase()) && !declaredByRunner.has(n.toLowerCase()));
+  const present = new Set(
+    valid.filter((v) => clean(v.grupo).toLowerCase() === groupKey).map((v) => v.runner.toLowerCase()),
+  );
+  const sinTiempos = groupRunners.filter((n) => !present.has(n.toLowerCase()));
+  const destinoGrupos = [];
+  for (const v of valid) {
+    if (!destinoGrupos.includes(v.grupo)) destinoGrupos.push(v.grupo);
+  }
 
   return {
     ok: true,
@@ -1011,11 +1246,12 @@ function validateNewTest(data, body) {
       trimestre: quarterOut,
       mes: monthOut,
       grupo: groupOut,
+      grupos: destinoGrupos,
       prueba: eventOut,
       tipo: is5k ? "5k" : "series",
     },
     resumen: {
-      corredores: validByRunner.size,
+      corredores: validById.size,
       filas: filas.length,
       esTest5K: is5k,
       patronesDeSeries: patrones,
@@ -1093,10 +1329,24 @@ function matchPaperRunner(nombrePapel, groupRoster, fullRoster) {
     if (sugerencias.length >= 5) break;
     if (!sugerencias.includes(s.nombre)) sugerencias.push(s.nombre);
   }
-  // 4) ¿Existe ese nombre exacto en otro grupo? Se avisa, no se asigna.
-  const fuera = (fullRoster || [])
-    .filter((r) => personKey(r.nombre) === key)
-    .map((r) => ({ nombre: r.nombre, grupos: (r.gruposTitulo || (r.grupos || []).map((g) => groupTitle(g))).slice(0, 3) }));
+  // 4) ¿Existe ese nombre exacto en otro grupo? Se avisa y no se asigna: el entrenador
+  //    decide si es un invitado puntual (se guardará en SU grupo) o un corredor nuevo.
+  //    Se devuelve una entrada por cada pareja nombre+grupo (puede haber varias personas
+  //    con el mismo nombre en grupos distintos).
+  const fuera = [];
+  for (const r of fullRoster || []) {
+    if (personKey(r.nombre) !== key) continue;
+    const titles = r.gruposTitulo || (r.grupos || []).map((g) => groupTitle(g));
+    (r.grupos || []).forEach((g, i) => {
+      fuera.push({
+        nombre: r.nombre,
+        grupo: g,
+        grupoTitulo: titles[i] || groupTitle(g),
+        grupos: titles.slice(0, 3),
+        oculto: r.oculto === true,
+      });
+    });
+  }
   return { nombre: "", sugerencias, fuera };
 }
 
@@ -1251,8 +1501,13 @@ function normalizePaperExtraction(parsed, ctx) {
     } else if (match.fuera.length) {
       const f = match.fuera[0];
       entry.fuera = match.fuera;
+      const vistos = [];
+      for (const x of match.fuera) {
+        const label = (x.grupoTitulo || x.grupo || "") + (x.oculto ? " (oculto)" : "");
+        if (label && !vistos.includes(label)) vistos.push(label);
+      }
       addAviso(
-        `«${nombrePapel}» no está en ${ctx.groupOut}; en Corredores «${f.nombre}» está en ${f.grupos.join(", ") || "otro grupo"}. Comprueba el grupo o elige el corredor.`
+        `«${nombrePapel}» no está en ${ctx.groupOut}; en Corredores «${f.nombre}» está en ${vistos.join(", ") || "otro grupo"}. Si vino con otro grupo, elige su nombre y su grupo en «Otros grupos» de la lista (se guardará en su grupo); si es alguien nuevo, elige «Nuevo corredor».`
       );
     }
     out.push(entry);
@@ -1393,6 +1648,7 @@ async function guardarPrueba(env, body) {
     filas: result.filas.length,
     corredores: result.resumen.corredores,
     destino: result.destino,
+    avisos: result.avisos,
     mensaje:
       skipped > 0
         ? `Se guardaron ${added} filas en la hoja; ${skipped} ya estaban y no se duplicaron.`

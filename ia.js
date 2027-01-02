@@ -89,6 +89,79 @@
     }
   }
 
+  /* ------------------------------------------------------------------ análisis guardados en este navegador */
+
+  var AI_STORE_PREFIX = "rmr.panelIA.v1:";
+  var AI_STORE_VERSION = 1;
+  var AI_STORE_MAX = 40;
+
+  function aiStoreKey(key) {
+    return AI_STORE_PREFIX + key;
+  }
+
+  function readLocalResult(key) {
+    try {
+      var raw = window.localStorage.getItem(aiStoreKey(key));
+      if (!raw) return null;
+      var obj = JSON.parse(raw);
+      if (!obj || obj.v !== AI_STORE_VERSION || typeof obj.text !== "string" || !obj.text.trim()) return null;
+      return {
+        text: obj.text,
+        meta: obj.meta && typeof obj.meta === "object" ? obj.meta : {},
+        fingerprint: typeof obj.fingerprint === "string" ? obj.fingerprint : "",
+        savedAt: Number(obj.savedAt) || 0,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function pruneLocalResults(ls) {
+    var entries = [];
+    for (var i = 0; i < ls.length; i++) {
+      var name = ls.key(i);
+      if (!name || name.indexOf(AI_STORE_PREFIX) !== 0) continue;
+      var at = 0;
+      try {
+        at = Number(JSON.parse(ls.getItem(name) || "{}").savedAt) || 0;
+      } catch (e) {
+        at = 0;
+      }
+      entries.push({ name: name, at: at });
+    }
+    if (entries.length <= AI_STORE_MAX) return;
+    entries.sort(function (a, b) {
+      return a.at - b.at;
+    });
+    for (var j = 0; j < entries.length - AI_STORE_MAX; j++) {
+      try {
+        ls.removeItem(entries[j].name);
+      } catch (e) {
+        /* nada que borrar */
+      }
+    }
+  }
+
+  function writeLocalResult(key, entry) {
+    try {
+      var ls = window.localStorage;
+      if (!ls) return;
+      ls.setItem(
+        aiStoreKey(key),
+        JSON.stringify({
+          v: AI_STORE_VERSION,
+          text: entry.text,
+          meta: entry.meta || {},
+          fingerprint: entry.fingerprint || "",
+          savedAt: entry.savedAt || Date.now(),
+        })
+      );
+      pruneLocalResults(ls);
+    } catch (e) {
+      /* cuota llena o almacenamiento bloqueado: el resultado sigue en pantalla */
+    }
+  }
+
   /* ------------------------------------------------------------------ puerta */
 
   function showGateError(message) {
@@ -301,6 +374,8 @@
           : "No se pudo completar el análisis (HTTP " + res.status + ").";
       throw new Error(message);
     }
+    // Respuesta de «sin cambios»: el análisis guardado en este navegador sigue al día.
+    if (data.unchanged === true) return data;
     if (typeof data.text !== "string" || !data.text.trim()) {
       throw new Error("El servidor no devolvió texto. Inténtalo de nuevo.");
     }
@@ -2850,12 +2925,55 @@
     }
   }
 
-  function metaLine(count, countLabel, data) {
+  function metaLine(count, countLabel, data, fromBrowser) {
     var parts = [];
     if (count > 0 && countLabel) parts.push(count + " " + countLabel);
-    parts.push(data.cached ? "Resultado guardado en caché" : "Generado ahora con Gemini");
+    parts.push(
+      fromBrowser
+        ? "Resultado guardado en tu navegador (al día)"
+        : data.cached
+          ? "Resultado guardado en caché"
+          : "Generado ahora con Gemini"
+    );
     parts.push("Datos de la hoja del club · " + formatNow());
     return parts.join(" · ");
+  }
+
+  // Petición de análisis del panel con la caché del navegador:
+  // - Si ya hay un análisis guardado para esa prueba/grupo, se manda su fingerprint.
+  // - El Worker responde unchanged:true si no hay cambios (sin llamar a Gemini) y se
+  //   muestra el texto guardado; si hay pruebas o datos nuevos, devuelve el análisis
+  //   nuevo y se guarda en el navegador.
+  async function runWithLocalCache(path, body, storeKey, apply) {
+    var saved = readLocalResult(storeKey);
+    var payload = {};
+    Object.keys(body).forEach(function (k) {
+      payload[k] = body[k];
+    });
+    if (saved && saved.fingerprint) payload.fingerprint = saved.fingerprint;
+    var data = await postTrainer(path, payload);
+    var meta = data.meta || {};
+    if (data.unchanged === true) {
+      if (!saved) throw new Error("El servidor no devolvió texto. Inténtalo de nuevo.");
+      writeLocalResult(storeKey, {
+        text: saved.text,
+        meta: meta,
+        fingerprint: saved.fingerprint,
+        savedAt: saved.savedAt || Date.now(),
+      });
+      apply(saved.text, meta, data, true);
+      return;
+    }
+    if (typeof data.text !== "string" || !data.text.trim()) {
+      throw new Error("El servidor no devolvió texto. Inténtalo de nuevo.");
+    }
+    writeLocalResult(storeKey, {
+      text: data.text,
+      meta: meta,
+      fingerprint: typeof data.fingerprint === "string" ? data.fingerprint : "",
+      savedAt: Date.now(),
+    });
+    apply(data.text, meta, data, false);
   }
 
   /* ------------------------------------------------------------------ acciones */
@@ -2882,22 +3000,29 @@
     );
 
     try {
-      var data = await postTrainer("/api/test", {
-        month: parsed.month,
-        event: parsed.event,
-        tipo: isInforme ? "informe" : "cronica",
-      });
-      var meta = data.meta || {};
-      var participantes = Number(meta.participantes);
-      renderResult(
-        "test",
-        heading + " · " + (meta.titulo || label),
-        data.text,
-        metaLine(
-          participantes > 0 ? participantes : 0,
-          participantes === 1 ? "corredor" : "corredores",
-          data
-        )
+      var storeKey = "test|" + tipo + "|" + parsed.month + "|" + parsed.event;
+      await runWithLocalCache(
+        "/api/test",
+        {
+          month: parsed.month,
+          event: parsed.event,
+          tipo: isInforme ? "informe" : "cronica",
+        },
+        storeKey,
+        function (text, meta, data, fromBrowser) {
+          var participantes = Number(meta.participantes);
+          renderResult(
+            "test",
+            heading + " · " + (meta.titulo || label),
+            text,
+            metaLine(
+              participantes > 0 ? participantes : 0,
+              participantes === 1 ? "corredor" : "corredores",
+              data,
+              fromBrowser
+            )
+          );
+        }
       );
     } catch (err) {
       if (err && err.auth) {
@@ -2927,22 +3052,29 @@
     showPanelLoading("grupo", "Analizando " + group + " en " + label + "…");
 
     try {
-      var data = await postTrainer("/api/grupo", {
-        month: parsed.month,
-        event: parsed.event,
-        group: group,
-      });
-      var meta = data.meta || {};
-      var participantes = Number(meta.participantes);
-      renderResult(
-        "grupo",
-        (meta.grupo || group) + " · " + (meta.titulo || label),
-        data.text,
-        metaLine(
-          participantes > 0 ? participantes : 0,
-          participantes === 1 ? "corredor" : "corredores",
-          data
-        )
+      var storeKey = "grupo|" + group + "|" + parsed.month + "|" + parsed.event;
+      await runWithLocalCache(
+        "/api/grupo",
+        {
+          month: parsed.month,
+          event: parsed.event,
+          group: group,
+        },
+        storeKey,
+        function (text, meta, data, fromBrowser) {
+          var participantes = Number(meta.participantes);
+          renderResult(
+            "grupo",
+            (meta.grupo || group) + " · " + (meta.titulo || label),
+            text,
+            metaLine(
+              participantes > 0 ? participantes : 0,
+              participantes === 1 ? "corredor" : "corredores",
+              data,
+              fromBrowser
+            )
+          );
+        }
       );
     } catch (err) {
       if (err && err.auth) {

@@ -2,18 +2,25 @@
    Se carga en index.html (web principal). Observa cuándo se abre la ficha de un corredor
    (diálogo de Radix) e inyecta dentro un bloque «Análisis IA de tu evolución» que llama al
    Worker «rmr-club-ia» (POST /api/corredor). Solo usa los datos de ese corredor: sin rankings,
-   sin comparaciones con otros corredores y sin medias de grupo. */
+   sin comparaciones con otros corredores y sin medias de grupo.
+   El análisis se guarda en el navegador (localStorage) junto con su huella (fingerprint).
+   Al abrir la ficha se muestra al instante y se pregunta al Worker si hay pruebas nuevas:
+   si no las hay, no se vuelve a llamar a Gemini; si las hay, se actualiza solo. */
 (function () {
   "use strict";
 
   var DEFAULT_IA_URL = "https://rmr-club-ia.josegose2021.workers.dev";
   var AI_TIMEOUT_MS = 75000;
+  var CHECK_TIMEOUT_MS = 30000;
+  var STORE_PREFIX = "rmr.fichaIA.v1:";
+  var STORE_VERSION = 1;
+  var STORE_MAX = 30;
   var INTRO =
     "Un resumen de tu progreso con tus propias marcas. No te compara con otros corredores: se fija en lo que has hecho y en lo que puedes seguir mejorando.";
   var RUN_LABEL = "Analizar mi evolución";
 
   var pending = null; // { runner, group, at }: tarjeta pulsada (nombre y grupo en bruto)
-  var sessions = {}; // "runner||grupo" -> { text, meta } (solo en memoria de esta pestaña)
+  var sessions = {}; // "runner||grupo" -> { text, meta, fingerprint, savedAt } (respaldo en memoria si localStorage no está disponible)
   var current = null; // ficha abierta: { key, runner, group, block, els, status, ... }
   var scheduled = false;
 
@@ -28,6 +35,95 @@
     return String(text == null ? "" : text)
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  /* ------------------------------------------------------------------ almacenamiento del navegador */
+
+  function safeStorage() {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    } catch (e) {
+      /* almacenamiento bloqueado por el navegador */
+    }
+    return null;
+  }
+
+  function storeKey(key) {
+    return STORE_PREFIX + key;
+  }
+
+  function readStored(key) {
+    var ls = safeStorage();
+    if (!ls) return null;
+    try {
+      var raw = ls.getItem(storeKey(key));
+      if (!raw) return null;
+      var obj = JSON.parse(raw);
+      if (!obj || obj.v !== STORE_VERSION || typeof obj.text !== "string" || !obj.text.trim()) return null;
+      return {
+        text: obj.text,
+        meta: obj.meta && typeof obj.meta === "object" ? obj.meta : {},
+        fingerprint: typeof obj.fingerprint === "string" ? obj.fingerprint : "",
+        savedAt: Number(obj.savedAt) || 0,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function pruneStored(ls) {
+    var entries = [];
+    for (var i = 0; i < ls.length; i++) {
+      var name = ls.key(i);
+      if (!name || name.indexOf(STORE_PREFIX) !== 0) continue;
+      var at = 0;
+      try {
+        at = Number(JSON.parse(ls.getItem(name) || "{}").savedAt) || 0;
+      } catch (e) {
+        at = 0;
+      }
+      entries.push({ name: name, at: at });
+    }
+    if (entries.length <= STORE_MAX) return;
+    entries.sort(function (a, b) {
+      return a.at - b.at;
+    });
+    for (var j = 0; j < entries.length - STORE_MAX; j++) {
+      try {
+        ls.removeItem(entries[j].name);
+      } catch (e) {
+        /* nada que borrar */
+      }
+    }
+  }
+
+  function writeStored(key, entry) {
+    var ls = safeStorage();
+    if (!ls) return;
+    try {
+      ls.setItem(
+        storeKey(key),
+        JSON.stringify({
+          v: STORE_VERSION,
+          text: entry.text,
+          meta: entry.meta || {},
+          fingerprint: entry.fingerprint || "",
+          savedAt: entry.savedAt || Date.now(),
+        })
+      );
+      pruneStored(ls);
+    } catch (e) {
+      /* cuota llena o almacenamiento bloqueado: el resultado sigue en pantalla y en memoria */
+    }
+  }
+
+  function formatSavedAt(ms) {
+    if (!ms) return "";
+    try {
+      return new Date(ms).toLocaleDateString("es-ES", { day: "numeric", month: "short", year: "numeric" });
+    } catch (e) {
+      return "";
+    }
   }
 
   function el(tag, className, text) {
@@ -104,12 +200,23 @@
     return html;
   }
 
-  function metaLine(meta, cached) {
+  function metaLine(meta, ctx) {
     var parts = [];
     var n = meta && Number(meta.pruebas);
     if (n > 0) parts.push(n === 1 ? "1 prueba" : n + " pruebas");
     if (meta && meta.subtitulo) parts.push(meta.subtitulo);
-    parts.push(cached ? "resultado guardado en caché" : "generado ahora con Gemini");
+    var origin = ctx && ctx.origin;
+    if (origin === "browser") {
+      var when = formatSavedAt(ctx.savedAt);
+      parts.push("guardado en tu navegador" + (when ? " el " + when : ""));
+      if (ctx.checking) parts.push("comprobando si hay pruebas nuevas…");
+      else if (ctx.checkFailed) parts.push("no se pudo comprobar si hay pruebas nuevas");
+      else if (ctx.upToDate) parts.push("al día");
+    } else if (origin === "cache") {
+      parts.push(ctx.updated ? "actualizado con las pruebas nuevas · guardado en caché" : "resultado guardado en caché");
+    } else {
+      parts.push(ctx && ctx.updated ? "actualizado con las pruebas nuevas · generado ahora con Gemini" : "generado ahora con Gemini");
+    }
     return parts.join(" · ");
   }
 
@@ -214,14 +321,14 @@
     e.result.hidden = !showResult;
     if (showResult) {
       e.textEl.innerHTML = renderAiText(ctx.text);
-      e.resultMeta.textContent = metaLine(ctx.meta, ctx.cached);
+      e.resultMeta.textContent = metaLine(ctx.meta, ctx);
     }
   }
 
   function mountBlock(block, info) {
     var key = info.runner + "||" + info.group;
     var els = block._fichaEls;
-    var saved = sessions[key];
+    var saved = readStored(key) || sessions[key] || null;
     current = {
       key: key,
       runner: info.runner,
@@ -231,27 +338,126 @@
       status: "idle",
       text: "",
       meta: null,
-      cached: false,
+      origin: "", // "browser" (guardado en este navegador) | "cache" (caché del Worker) | "fresh"
+      updated: false,
+      upToDate: false,
+      checking: false,
+      checkFailed: false,
+      fingerprint: "",
+      savedAt: 0,
+      seq: 0,
       errorMessage: "",
     };
     els.copyBtn.textContent = "Copiar";
-    if (saved) {
+    if (saved && saved.text) {
       current.text = saved.text;
-      current.meta = saved.meta;
-      current.cached = true;
+      current.meta = saved.meta || {};
+      current.fingerprint = saved.fingerprint || "";
+      current.savedAt = saved.savedAt || Date.now();
+      current.origin = "browser";
       current.status = "done";
     }
     applyStatus();
+    // Si ya estaba guardado en este navegador, se muestra al instante y se comprueba
+    // en segundo plano si hay pruebas nuevas (sin volver a pedir el análisis si no las hay).
+    if (current.status === "done" && current.fingerprint) {
+      checkForUpdates(current);
+    }
   }
 
   /* ------------------------------------------------------------------ análisis */
+
+  function saveCurrent(ctx) {
+    var entry = {
+      text: ctx.text,
+      meta: ctx.meta || {},
+      fingerprint: ctx.fingerprint || "",
+      savedAt: ctx.savedAt || Date.now(),
+    };
+    sessions[ctx.key] = entry;
+    writeStored(ctx.key, entry);
+  }
+
+  // Comprueba con el Worker si los datos del corredor han cambiado (pruebas nuevas).
+  // Si la huella coincide, el Worker responde unchanged:true sin llamar a Gemini.
+  // Si hay cambios, el Worker devuelve el análisis nuevo y se actualiza y guarda solo.
+  async function checkForUpdates(ctx) {
+    if (!ctx || current !== ctx) return;
+    if (!ctx.fingerprint || ctx.status === "loading" || ctx.checking) return;
+    var seq = ++ctx.seq;
+    ctx.checking = true;
+    ctx.checkFailed = false;
+    applyStatus();
+
+    var controller = new AbortController();
+    var timer = setTimeout(function () {
+      controller.abort();
+    }, CHECK_TIMEOUT_MS);
+
+    try {
+      var res = await fetch(apiUrl("/api/corredor"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ runner: ctx.runner, group: ctx.group, fingerprint: ctx.fingerprint }),
+        signal: controller.signal,
+      });
+      var data = null;
+      try {
+        data = await res.json();
+      } catch (e) {
+        data = null;
+      }
+      if (current !== ctx || ctx.seq !== seq) return;
+      ctx.checking = false;
+      if (!res.ok || !data || data.ok === false) {
+        // Se mantiene el análisis guardado; el botón «Volver a analizar» sigue disponible.
+        ctx.checkFailed = true;
+        applyStatus();
+        return;
+      }
+      if (data.unchanged === true) {
+        if (data.meta && typeof data.meta === "object") {
+          ctx.meta = data.meta;
+          saveCurrent(ctx);
+        }
+        ctx.upToDate = true;
+        ctx.checkFailed = false;
+        applyStatus();
+        return;
+      }
+      if (typeof data.text === "string" && data.text.trim()) {
+        ctx.text = data.text;
+        ctx.meta = data.meta || {};
+        if (typeof data.fingerprint === "string" && data.fingerprint) ctx.fingerprint = data.fingerprint;
+        ctx.origin = data.cached ? "cache" : "fresh";
+        ctx.updated = true;
+        ctx.upToDate = true;
+        ctx.checkFailed = false;
+        ctx.savedAt = Date.now();
+        saveCurrent(ctx);
+        applyStatus();
+        return;
+      }
+      ctx.checkFailed = true;
+      applyStatus();
+    } catch (err) {
+      if (current !== ctx || ctx.seq !== seq) return;
+      ctx.checking = false;
+      ctx.checkFailed = true;
+      applyStatus();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async function runAnalysis() {
     var ctx = current;
     if (!ctx) return;
     if (ctx.status === "loading") return;
+    var seq = ++ctx.seq;
     ctx.status = "loading";
     ctx.errorMessage = "";
+    ctx.checking = false;
     applyStatus();
 
     var controller = new AbortController();
@@ -272,7 +478,7 @@
       } catch (e) {
         data = null;
       }
-      if (current !== ctx) return;
+      if (current !== ctx || ctx.seq !== seq) return;
       if (!res.ok || !data || data.ok === false) {
         var message =
           data && typeof data.error === "string" && data.error
@@ -285,12 +491,17 @@
       }
       ctx.text = data.text;
       ctx.meta = data.meta || {};
-      ctx.cached = !!data.cached;
-      sessions[ctx.key] = { text: data.text, meta: ctx.meta };
+      ctx.fingerprint = typeof data.fingerprint === "string" ? data.fingerprint : "";
+      ctx.origin = data.cached ? "cache" : "fresh";
+      ctx.updated = false;
+      ctx.upToDate = true;
+      ctx.checkFailed = false;
+      ctx.savedAt = Date.now();
+      saveCurrent(ctx);
       ctx.status = "done";
       applyStatus();
     } catch (err) {
-      if (current !== ctx) return;
+      if (current !== ctx || ctx.seq !== seq) return;
       var text;
       if (err && (err.name === "AbortError" || /tardando demasiado/.test(err.message || ""))) {
         text = "El análisis está tardando demasiado. Inténtalo de nuevo en unos segundos.";

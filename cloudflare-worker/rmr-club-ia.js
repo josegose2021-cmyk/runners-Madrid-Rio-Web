@@ -1,4 +1,14 @@
-// Worker de análisis con IA para la web del club Runners Madrid Río (v8).
+// Worker de análisis con IA para la web del club Runners Madrid Río (v9).
+//
+// Novedades v9:
+//   - Los análisis (/api/corredor, /api/test, /api/grupo) devuelven también
+//     `fingerprint` (versión del prompt + huella de los datos exactos del análisis).
+//     El navegador guarda el análisis junto con su `fingerprint` y, al volver a abrirlo,
+//     lo muestra al instante y manda `fingerprint` en la petición: si la huella coincide,
+//     el Worker responde {ok:true, unchanged:true, fingerprint, meta} SIN llamar a Gemini
+//     ni devolver texto. Solo cuando hay pruebas nuevas (o cambia el prompt) se genera
+//     un análisis nuevo. Es una comprobación barata y no gasta el límite de IA (20/min
+//     por IP); el límite se aplica solo cuando hay que devolver un análisis (caché o Gemini).
 //
 // Novedades v8:
 //   - «Nueva prueba»: un corredor de otro grupo (invitado) se guarda en SU grupo
@@ -103,10 +113,12 @@
 //        (rows[].nuevo=true corredor nuevo; rows[].grupo=<oficial> invitado que se guarda en su grupo)
 //   POST /api/entrenador/leer-papel     (entrenador, Gemini con visión) foto -> corredores y tiempos
 //   POST /api/entrenador/guardar-prueba (entrenador, sin Gemini) valida y guarda en Resultados
-//   POST /api/corredor              {runner, group}              -> análisis individual (público)
-//   POST /api/test                  {month, event, tipo}         -> "cronica" | "informe" (entrenador)
-//   POST /api/grupo                 {month, event, group}        -> informe del grupo (entrenador)
-//   Los POST de análisis devuelven {ok:true, text, cached, meta}.
+//   POST /api/corredor              {runner, group, fingerprint?}              -> análisis individual (público)
+//   POST /api/test                  {month, event, tipo, fingerprint?}          -> "cronica" | "informe" (entrenador)
+//   POST /api/grupo                 {month, event, group, fingerprint?}         -> informe del grupo (entrenador)
+//   Los POST de análisis devuelven {ok:true, text, cached, meta, fingerprint}. Si el cuerpo
+//   trae fingerprint y coincide con los datos actuales, devuelven {ok:true, unchanged:true,
+//   fingerprint, meta} (sin texto y sin llamar a Gemini).
 
 const DEFAULT_SHEET_ID = "1Yz4bLaoBl0P3KL4e_9V6oLGqvi0_w_l_K3cc9zDFB4g";
 const DEFAULT_CACHE_TTL_SECONDS = 60;
@@ -185,7 +197,7 @@ export default {
           return json({
             ok: true,
             service: "rmr-club-ia",
-            version: 8,
+            version: 9,
             descripcion: "Análisis con IA de Runners Madrid Río (datos de Google Sheets + Gemini)",
             endpoints: {
               health: "GET /api/health",
@@ -195,9 +207,9 @@ export default {
               validarPrueba: "POST /api/entrenador/validar-prueba {season, quarter, month, group, event, rows} (solo entrenador; no usa Gemini; rows[].nuevo=true para corredor nuevo; rows[].grupo=<grupo oficial> para invitados que se guardan en su grupo)",
               leerPapel: "POST /api/entrenador/leer-papel {group, event, image} (solo entrenador; Gemini lee la foto del papel)",
               guardarPrueba: "POST /api/entrenador/guardar-prueba {season, quarter, month, group, event, rows} (solo entrenador; valida y guarda en Resultados)",
-              corredor: "POST /api/corredor {runner, group} (público; para la ficha del corredor)",
-              test: "POST /api/test {month, event, tipo: 'cronica' | 'informe'} (solo entrenador)",
-              grupo: "POST /api/grupo {month, event, group} (solo entrenador)",
+              corredor: "POST /api/corredor {runner, group, fingerprint?} (público; para la ficha del corredor; fingerprint opcional: si coincide con los datos actuales devuelve unchanged:true sin llamar a Gemini)",
+              test: "POST /api/test {month, event, tipo: 'cronica' | 'informe', fingerprint?} (solo entrenador; fingerprint opcional)",
+              grupo: "POST /api/grupo {month, event, group, fingerprint?} (solo entrenador; fingerprint opcional)",
             },
           }, 200, cors);
         }
@@ -309,15 +321,6 @@ export default {
         if (failure) return trainerErrorResponse(failure, cors);
       }
 
-      const decision = checkRateLimit(ip);
-      if (!decision.allowed) {
-        return json(
-          { ok: false, error: "Has hecho demasiadas peticiones de IA en poco tiempo. Espera unos segundos e inténtalo de nuevo." },
-          429,
-          { ...cors, "retry-after": String(decision.retryAfterSeconds) },
-        );
-      }
-
       const raw = await request.text();
       if (raw.length > MAX_BODY_LENGTH) {
         return json({ ok: false, error: "La petición es demasiado grande." }, 413, cors);
@@ -340,10 +343,32 @@ export default {
             ? buildGroupFacts(data, body)
             : buildTestFacts(data, body);
 
-      const cacheKey = `${path}:${hash(JSON.stringify(facts))}:${PROMPT_VERSION}`;
+      // Huella del análisis: datos exactos (facts) + versión del prompt. El navegador la
+      // guarda con el texto y la reenvía para saber si hay pruebas nuevas sin llamar a Gemini.
+      const factsHash = hash(JSON.stringify(facts));
+      const fingerprint = `${PROMPT_VERSION}:${factsHash}`;
+      const clientFingerprint =
+        typeof body.fingerprint === "string" ? body.fingerprint.trim().slice(0, 80) : "";
+      if (clientFingerprint && clientFingerprint === fingerprint) {
+        // Comprobación barata: no gasta el límite de IA (no se llama a Gemini).
+        return json({ ok: true, unchanged: true, fingerprint, meta: facts.meta }, 200, cors);
+      }
+
+      // El límite de IA se aplica solo cuando de verdad hay que responder con un análisis
+      // (caché del Worker o Gemini), no en las comprobaciones «sin cambios».
+      const decision = checkRateLimit(ip);
+      if (!decision.allowed) {
+        return json(
+          { ok: false, error: "Has hecho demasiadas peticiones de IA en poco tiempo. Espera unos segundos e inténtalo de nuevo." },
+          429,
+          { ...cors, "retry-after": String(decision.retryAfterSeconds) },
+        );
+      }
+
+      const cacheKey = `${path}:${factsHash}:${PROMPT_VERSION}`;
       const cachedText = readAiCache(cacheKey);
       if (cachedText) {
-        return json({ ok: true, cached: true, text: cachedText, meta: facts.meta }, 200, cors);
+        return json({ ok: true, cached: true, fingerprint, text: cachedText, meta: facts.meta }, 200, cors);
       }
 
       const prompt = buildPrompt(path, facts);
@@ -356,7 +381,7 @@ export default {
         return json({ ok: false, error: generated.body.error }, generated.status, cors);
       }
       writeAiCache(cacheKey, generated.body.text);
-      return json({ ok: true, cached: false, text: generated.body.text, meta: facts.meta }, 200, cors);
+      return json({ ok: true, cached: false, fingerprint, text: generated.body.text, meta: facts.meta }, 200, cors);
     } catch (err) {
       if (err instanceof HttpError) {
         return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status, cors);
